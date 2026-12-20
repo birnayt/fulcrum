@@ -1880,3 +1880,151 @@ def test_multiseed_stability_and_swapped_role_order_null():
     assert np.allclose(r_rev.da_lfc, -r_fwd.da_lfc, atol=1e-6)
     assert int(r_fwd.da_sig.sum()) == int(r_rev.da_sig.sum())
     assert int(r_fwd.state_sig.sum()) == int(r_rev.state_sig.sum())
+
+
+def test_exact_permutation_enumeration_zero_seed_drift():
+    """Verify exact stratified permutation enumeration gives 0 flips across 5 seeds on finite designs (b_exact <= 4*n_draws)."""
+    adata = _make_toy_cohort(seed=71, n_donors=12, expand_ct0=2.5)
+    X_mod = adata.X.toarray() if hasattr(adata.X, "toarray") else adata.X.copy()
+    mask_ct1_case = (adata.obs["cell_type"] == "CT1").values & (adata.obs["condition"] == "case").values
+    X_mod[mask_ct1_case, :15] += 1.6
+    adata.X = X_mod
+    res = [
+        fl.fit(adata, design="~ condition", sample_key="donor", contrast="condition", test_intrinsic=True, seed=s, device="cpu")
+        for s in (0, 1, 2, 7, 42)
+    ]
+    assert res[0].da_sig.mean() > 0.05 and res[0].state_sig.mean() > 0.05
+    for r in res[1:]:
+        assert np.array_equal(res[0].da_sig, r.da_sig)
+        assert np.array_equal(res[0].state_sig, r.state_sig)
+        assert float(np.max(np.abs(res[0].da_fdr - r.da_fdr))) == 0.0
+        # Leaves with b_leaf >= 32 have exact 0.0 state_fdr diff; tiny b_leaf < 32 leaves use 1000 rotation draws
+        assert float(np.max(np.abs(res[0].state_fdr - r.state_fdr))) < 0.01
+
+
+def test_intrinsic_count_exposure_thinning_null_both_orders():
+    """Verify raw integer count 2x and 5x binomial thinning gives calibrated state-shift null in both orders with identical X_pca."""
+    for p_thin in (0.50, 0.20):
+        for thin_grp in ("case", "ctrl"):
+            st_hits, g_hits, da_hits = 0, 0, 0
+            for s in range(5):
+                rg = np.random.default_rng(9500 + s)
+                D, n_cl, K, G = 12, 4, 10, 80
+                cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 7.5
+                base_log = rg.normal(-4.5, 1.2, (n_cl, G))
+                Zl, Cl, dl, cl = [], [], [], []
+                for d in range(D):
+                    nd = 180; ass = rg.choice(n_cl, nd)
+                    Zl.append((cents[ass] + rg.normal(0, 1.0, (nd, K))).astype(np.float32))
+                    rates_d = np.exp(base_log + rg.normal(0, 0.15, (1, G)))
+                    rates_d /= rates_d.sum(axis=1, keepdims=True)
+                    lib = rg.lognormal(np.log(2500.0), 0.35, nd)
+                    Cl.append(rg.poisson(rates_d[ass] * lib[:, None]).astype(np.float32))
+                    dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 6 else "ctrl"))
+                Z_all = np.vstack(Zl); C_base = np.vstack(Cl)
+                obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
+                m_thin = (obs["cond"].values == thin_grp)
+                C_th = C_base.copy()
+                C_th[m_thin] = rg.binomial(C_base[m_thin].astype(np.int64), p_thin).astype(np.float32)
+                a = ad.AnnData(X=sp.csr_matrix(C_th), obs=obs)
+                a.obsm["X_pca"] = Z_all
+                r = fl.fit(a, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu")
+                da_hits += int(r.da_sig.any())
+                st_hits += int(r.state_sig.any())
+                g_hits += int((r.intrinsic.gene_fdr <= 0.05).any())
+            assert da_hits <= 1, f"p_thin={p_thin} thin={thin_grp}: DA={da_hits}/5"
+            assert st_hits <= 1, f"p_thin={p_thin} thin={thin_grp}: STATE={st_hits}/5"
+            assert g_hits <= 1, f"p_thin={p_thin} thin={thin_grp}: GENE={g_hits}/5"
+
+
+def test_structureless_gaussian_multi_size_paths():
+    """Verify structureless single Gaussian yields 1 leaf and 0 calls across CPU and CUDA size paths."""
+    import torch
+    rg = np.random.default_rng(8120)
+    for N, dev in [(4000, "cpu"), (20000, "cpu"), (60000, "cuda" if torch.cuda.is_available() else "cpu")]:
+        Z = rg.normal(0, 1, (N, 12)).astype(np.float32)
+        D = 12
+        sids = np.array([f"D{i:02d}" for i in range(D)])[rg.integers(0, D, N)]
+        meta = pd.DataFrame({"cond": pd.Categorical(["ctrl" if i < 6 else "case" for i in range(D)], categories=["ctrl", "case"])}, index=[f"D{i:02d}" for i in range(D)])
+        r = fl.fit_arrays(Z, sids, meta, design="~ cond", contrast="cond", align="auto", seed=0, device=dev)
+        assert r.n_leaves == 1
+        assert int(r.da_sig.sum()) == 0
+
+
+def test_median_ratio_exposure_fractional_invariance_and_composition_immunity():
+    """Verify W-MoR exposure normalization has zero integer-sniff cliff (rescaled/fractional counts) and zero gene composition bias."""
+    rg = np.random.default_rng(8190)
+    D, n_cl, K, G = 12, 3, 8, 300
+    cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 7.5
+    rates = np.exp(rg.normal(-5.0, 1.0, G)); rates[:10] *= 15.0
+    Zl, Cl_null, Cl_comp, dl, cl = [], [], [], [], []
+    for d in range(D):
+        nd = 180; ass = rg.choice(n_cl, nd)
+        Zl.append((cents[ass] + rg.normal(0, 1.0, (nd, K))).astype(np.float32))
+        c_base = rg.poisson(np.broadcast_to(rates[None, :] * 2000.0 / rates.sum(), (nd, G))).astype(np.float32)
+        c_th = rg.binomial(c_base.astype(np.int64), 0.5).astype(np.float32) if d >= 6 else c_base.copy()
+        Cl_null.append(c_th)
+        r_comp = rates.copy()
+        if d >= 6:
+            r_comp[:10] *= 4.0
+        Cl_comp.append(rg.poisson(np.broadcast_to(r_comp[None, :] * 2000.0 / rates.sum(), (nd, G))).astype(np.float32))
+        dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 6 else "ctrl"))
+    Z_all = np.vstack(Zl)
+    obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
+
+    X_int = sp.csr_matrix(np.vstack(Cl_null))
+    X_sc = X_int * 1.3
+    X_frac = X_int.copy(); X_frac.data[0] += 0.5
+    a0 = ad.AnnData(X=X_int, obs=obs.copy()); a0.obsm["X_pca"] = Z_all.copy()
+    a1 = ad.AnnData(X=X_sc, obs=obs.copy()); a1.obsm["X_pca"] = Z_all.copy()
+    a2 = ad.AnnData(X=X_frac, obs=obs.copy()); a2.obsm["X_pca"] = Z_all.copy()
+    r0 = fl.fit(a0, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu")
+    r1 = fl.fit(a1, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu")
+    r2 = fl.fit(a2, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu")
+    assert r0.intrinsic.exposure_norm_applied and r1.intrinsic.exposure_norm_applied and r2.intrinsic.exposure_norm_applied
+    assert float(np.max(np.abs(r0.state_fdr - r1.state_fdr))) < 1e-10
+    assert int(r0.state_sig.sum()) == int(r1.state_sig.sum()) == int(r2.state_sig.sum()) == 0
+
+    ac = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl_comp)), obs=obs.copy()); ac.obsm["X_pca"] = Z_all.copy()
+    rc = fl.fit(ac, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu")
+    assert int((rc.intrinsic.gene_fdr[:10] <= 0.05).sum()) >= 8
+    assert int((rc.intrinsic.gene_fdr[10:] <= 0.05).sum()) <= 5
+
+    rn = fl.fit(a0, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, exposure_norm="none", seed=0, device="cpu")
+    assert not rn.intrinsic.exposure_norm_applied
+
+
+def test_log1p_uns_declaration_skips_exposure_norm_and_warns():
+    """Verify adata.uns['log1p'] with X in use skips median-of-ratios scaling with a warning, while layer='counts' still normalizes."""
+    rg = np.random.default_rng(8195)
+    D, n_cl, K, G = 12, 3, 8, 100
+    cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 7.5
+    rates = np.exp(rg.normal(-4.5, 1.0, G)); rates /= rates.sum()
+    Zl, Cl, dl, cl = [], [], [], []
+    for d in range(D):
+        nd = 160; ass = rg.choice(n_cl, nd)
+        Zl.append((cents[ass] + rg.normal(0, 1.0, (nd, K))).astype(np.float32))
+        c_d = rg.poisson(np.broadcast_to(rates[None, :] * 2000.0, (nd, G))).astype(np.float32)
+        if d >= 6:
+            c_d = rg.binomial(c_d.astype(np.int64), 0.5).astype(np.float32)
+        Cl.append(c_d); dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if d >= 6 else "ctrl"))
+    C_raw = sp.csr_matrix(np.vstack(Cl))
+    X_log = C_raw.copy()
+    tot = np.maximum(np.asarray(X_log.sum(axis=1)).ravel(), 1.0)
+    X_log = sp.diags(1e4 / tot) @ X_log
+    X_log.data = np.log1p(X_log.data)
+    obs = pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])})
+    a = ad.AnnData(X=X_log, obs=obs)
+    a.obsm["X_pca"] = np.vstack(Zl)
+    a.layers["counts"] = C_raw
+    a.uns["log1p"] = {"base": None}
+
+    with pytest.warns(UserWarning, match="log1p"):
+        r_log = fl.fit(a, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, seed=0, device="cpu")
+    r_none = fl.fit(a, design="~ cond", sample_key="donor", contrast="cond", test_intrinsic=True, exposure_norm="none", seed=0, device="cpu")
+    assert not r_log.intrinsic.exposure_norm_applied
+    assert float(np.max(np.abs(r_log.state_fdr - r_none.state_fdr))) == 0.0
+
+    r_layer = fl.fit(a, design="~ cond", sample_key="donor", contrast="cond", layer="counts", test_intrinsic=True, seed=0, device="cpu")
+    assert r_layer.intrinsic.exposure_norm_applied
+    assert int(r_layer.state_sig.sum()) == 0

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import time
+import warnings
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -74,10 +75,11 @@ def fit_arrays(
     test_intrinsic: bool = False,
     align: str = "auto",
     alpha: float = 0.05,
-    n_draws: int = 250,
+    n_draws: int = 1000,
     seed: int = 0,
     device: str = "auto",
     sample_blocks: np.ndarray | list | None = None,
+    exposure_norm: str = "median_ratio",
 ) -> FulcrumResult:
     """
     Core NumPy/SciPy API for Fulcrum. Works directly on an embedding matrix Z (N, K),
@@ -87,6 +89,8 @@ def fit_arrays(
     t0 = time.perf_counter()
     if align not in ("auto", "none"):
         raise ValueError(f"align must be 'auto' or 'none', got {align!r}")
+    if exposure_norm not in ("median_ratio", "none"):
+        raise ValueError(f"exposure_norm must be 'median_ratio' or 'none', got {exposure_norm!r}")
     if device not in ("auto", "cpu", "cuda"):
         raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
     if not (isinstance(alpha, (int, float)) and np.isfinite(alpha) and 0.0 < float(alpha) < 1.0):
@@ -206,7 +210,7 @@ def fit_arrays(
     if test_intrinsic and X_expr is not None:
         intr_res = test_intrinsic_state_shift(
             Z_work, X_expr, qm, X, target_cols, batch_strata, target_is_cat,
-            alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned,
+            alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm,
         )
 
     leaf_df = pd.DataFrame({
@@ -265,10 +269,11 @@ def fit(
     test_intrinsic: bool = False,
     align: str = "auto",
     alpha: float = 0.05,
-    n_draws: int = 250,
+    n_draws: int = 1000,
     seed: int = 0,
     device: str = "auto",
     block_key: str | None = None,
+    exposure_norm: str = "median_ratio",
     copy: bool = False,
 ) -> FulcrumResult:
     """
@@ -319,6 +324,22 @@ def fit(
     X_expr = (adata.layers[layer] if layer is not None else adata.X) if test_intrinsic else None
     gnames = adata.var_names.to_numpy(dtype=str) if test_intrinsic else None
 
+    eff_exposure_norm = exposure_norm
+    if (
+        test_intrinsic
+        and layer is None
+        and exposure_norm == "median_ratio"
+        and "log1p" in adata.uns
+    ):
+        warnings.warn(
+            "adata.uns['log1p'] indicates adata.X is log-transformed; skipping median-of-ratios "
+            "exposure normalization. State-shift calls on logged input remain confounded by "
+            "sequencing depth; pass raw counts via `layer=` (or include `log_depth` in `design`).",
+            UserWarning,
+            stacklevel=2,
+        )
+        eff_exposure_norm = "none"
+
     res = fit_arrays(
         Z=Z,
         sample_ids=sample_ids,
@@ -334,6 +355,7 @@ def fit(
         seed=seed,
         device=device,
         sample_blocks=sample_blocks,
+        exposure_norm=eff_exposure_norm,
     )
 
     # Write results cleanly into adata.obs and adata.uns when not backed read-only

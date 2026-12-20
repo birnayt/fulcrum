@@ -2,5 +2,5 @@
 from .api import fit, fit_arrays, FulcrumResult
 from .intrinsic import IntrinsicShiftResult
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 __all__ = ["fit", "fit_arrays", "FulcrumResult", "IntrinsicShiftResult", "__version__"]

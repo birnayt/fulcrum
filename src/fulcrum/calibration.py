@@ -1,5 +1,6 @@
 """Dual-Regime Exchangeable Calibration, Correlated-Noise SURE Witness, and Exact BH."""
 from __future__ import annotations
+import itertools
 import math
 import numpy as np
 import scipy.sparse as sp
@@ -102,14 +103,53 @@ def count_exact_permutations(
     return total
 
 
+def _unique_multiset_perms(vals_codes: np.ndarray):
+    """Yield all distinct permutations of a 1D integer code array in deterministic lexicographic order."""
+    uniq, counts = np.unique(vals_codes, return_counts=True)
+    n = len(vals_codes)
+    if len(uniq) <= 1:
+        yield tuple(vals_codes.tolist())
+        return
+    if len(uniq) == 2:
+        u0, u1 = int(uniq[0]), int(uniq[1])
+        c1 = int(counts[1])
+        for idxs in itertools.combinations(range(n), c1):
+            arr = [u0] * n
+            for idx in idxs:
+                arr[idx] = u1
+            yield tuple(arr)
+        return
+    rem = {int(u): int(c) for u, c in zip(uniq, counts)}
+    keys_sorted = sorted(rem.keys())
+    buf = [0] * n
+
+    def _rec(pos: int):
+        if pos == n:
+            yield tuple(buf)
+            return
+        for k in keys_sorted:
+            if rem[k] > 0:
+                rem[k] -= 1
+                buf[pos] = k
+                yield from _rec(pos + 1)
+                rem[k] += 1
+
+    yield from _rec(0)
+
+
 def generate_stratified_permutations(
     x_target: np.ndarray,
     batch_strata: np.ndarray,
     B_target: int,
     rng: np.random.Generator,
     sample_blocks: np.ndarray | None = None,
+    exact_enum_cap: int = 0,
 ) -> np.ndarray:
-    """Generate up to B_target distinct non-trivial stratified permutations of x_target (1D or 2D)."""
+    """
+    Generate distinct non-trivial stratified permutations of x_target (1D or 2D).
+    When the complete stratified permutation space has size <= exact_enum_cap, enumerates every
+    distinct non-trivial permutation deterministically (zero Monte Carlo variance across seeds).
+    """
     arr = np.asarray(x_target, dtype=np.float64)
     is_1d = arr.ndim == 1
     X2 = arr[:, None] if is_1d else arr
@@ -129,6 +169,30 @@ def generate_stratified_permutations(
         # Also exclude exact global negation for 1-DoF symmetric binary contrasts
         c_u = U_base[:, 0] - np.mean(U_base[:, 0])
         seen.add(tuple(np.round((-c_u + np.mean(U_base[:, 0])).ravel(), 6).tolist()))
+
+    if exact_enum_cap > 0 and mode != "none" and len(groups) > 0:
+        b_exact = count_exact_permutations(x_target, batch_strata, True, sample_blocks=sample_blocks)
+        if 0 < b_exact <= exact_enum_cap:
+            t_codes = _encode_target_rows(U_base)
+            code_to_row: dict[int, np.ndarray] = {}
+            for idx_u, cd in enumerate(t_codes):
+                icd = int(cd)
+                if icd not in code_to_row:
+                    code_to_row[icd] = U_base[idx_u].copy()
+            per_grp_lists = [list(_unique_multiset_perms(t_codes[grp])) for grp in groups]
+            plist_ex: list[np.ndarray] = []
+            for combo in itertools.product(*per_grp_lists):
+                Up = U_base.copy()
+                for grp, perm_codes in zip(groups, combo):
+                    for pos_j, cd in enumerate(perm_codes):
+                        Up[grp[pos_j]] = code_to_row[cd]
+                key = tuple(np.round(Up.ravel(), 6).tolist())
+                if key not in seen:
+                    seen.add(key)
+                    Xp_draw = Up[blk_inv] if mode == "between_block" else Up
+                    plist_ex.append(Xp_draw[:, 0] if is_1d else Xp_draw)
+            if len(plist_ex) > 0:
+                return np.stack(plist_ex, axis=0)
 
     plist: list[np.ndarray] = []
     for _ in range(max(B_target * 25, 2000)):
@@ -596,7 +660,7 @@ def run_exchangeable_da_inference(
     eigvals_L: np.ndarray,
     eigvecs_L: np.ndarray,
     tau_comp: float,
-    n_draws: int = 250,
+    n_draws: int = 1000,
     alpha: float = 0.05,
     seed: int = 0,
     sample_blocks: np.ndarray | None = None,
@@ -801,9 +865,10 @@ def run_exchangeable_da_inference(
 
     if use_perm:
         regime = "exact_stratified_permutation"
-        B_target = min(B, max(b_exact - 2, 1))
+        enum_cap = 4 * B
+        B_target = max(b_exact - 2, 1) if b_exact <= enum_cap else B
         perm_draws = generate_stratified_permutations(
-            x_target_for_perm, batch_strata, B_target, rng, sample_blocks=sample_blocks
+            x_target_for_perm, batch_strata, B_target, rng, sample_blocks=sample_blocks, exact_enum_cap=enum_cap
         )
         B_eff = int(perm_draws.shape[0])
     else:

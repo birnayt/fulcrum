@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import math
+import warnings
 import numpy as np
 import scipy.sparse as sp
 from scipy.stats import t as student_t, f as f_dist
@@ -111,7 +112,133 @@ class IntrinsicShiftResult:
     gene_fdr: np.ndarray           # (G,) BH FDR across genes
     q_star: float                  # significance threshold alpha
     calibration_regime: str        # exact_stratified_permutation or donor_coupled_orthogonal_rotation
+    exposure_norm_applied: bool = False  # True when median-of-ratios donor exposure normalization ran
 
+
+def _scan_expression_exposure(
+    X_expr,
+    donor_codes: np.ndarray,
+    cell_leaf_hard: np.ndarray,
+    D: int,
+    M: int,
+    exposure_norm: str = "median_ratio",
+    chunk_size: int = 8192,
+) -> tuple[np.ndarray | None, np.ndarray, bool]:
+    """
+    Single streamed O(nnz) scan over X_expr (backed-AnnData & CSR/CSC/dense safe):
+      - validates finiteness and computes per-cell total L_cell[i] = sum_g X_expr[i, g],
+      - when exposure_norm == 'median_ratio', estimates one composition-invariant donor exposure
+        factor sf_d via within-leaf pooled DESeq2 median-of-ratios (Anders & Huber 2010) for ANY
+        non-negative expression matrix (integer or fractional counts — zero integer-sniffing cliff),
+        warning and leaving X_expr unscaled if negative entries are present.
+    Returns (donor_sf_or_None (D,), L_cell (N,), exposure_norm_applied).
+    """
+    N, G = int(X_expr.shape[0]), int(X_expr.shape[1])
+    L_cell = np.zeros(N, dtype=np.float64)
+    if exposure_norm == "none":
+        return None, L_cell, False
+
+    min_val = np.inf
+    any_nonzero = False
+    for c0 in range(0, N, chunk_size):
+        c1 = min(c0 + chunk_size, N)
+        blk = X_expr[c0:c1]
+        if sp.issparse(blk):
+            if not sp.isspmatrix_csr(blk):
+                blk = blk.tocsr()
+            if blk.nnz > 0:
+                dat = np.asarray(blk.data, dtype=np.float64)
+                if not np.all(np.isfinite(dat)):
+                    raise ValueError("X_expr contains NaN or infinite values.")
+                min_val = min(min_val, float(np.min(dat)))
+                any_nonzero = True
+            L_cell[c0:c1] = np.asarray(blk.sum(axis=1, dtype=np.float64), dtype=np.float64).ravel()
+        else:
+            arr = np.asarray(blk, dtype=np.float64)
+            if arr.size > 0:
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError("X_expr contains NaN or infinite values.")
+                min_val = min(min_val, float(np.min(arr)))
+                if np.any(arr != 0.0):
+                    any_nonzero = True
+            L_cell[c0:c1] = np.sum(arr, axis=1)
+
+    if not any_nonzero or float(np.sum(L_cell)) <= 0.0:
+        return None, L_cell, False
+    if min_val < -1e-7:
+        warnings.warn(
+            "exposure_norm='median_ratio' skipped because X_expr contains negative values "
+            "(pass exposure_norm='none' to silence this warning for centered/signed expression).",
+            UserWarning,
+            stacklevel=3,
+        )
+        return None, L_cell, False
+
+    leaf_order = np.argsort(cell_leaf_hard, kind="mergesort")
+    leaf_sorted = cell_leaf_hard[leaf_order]
+    leaf_starts = np.searchsorted(leaf_sorted, np.arange(M), side="left")
+    leaf_ends = np.searchsorted(leaf_sorted, np.arange(M), side="right")
+
+    log_sf_lists: list[list[tuple[float, float]]] = [[] for _ in range(D)]
+    for m in range(M):
+        ls, le = int(leaf_starts[m]), int(leaf_ends[m])
+        if le - ls < 2:
+            continue
+        idx_m = leaf_order[ls:le]
+        d_m = donor_codes[idx_m]
+        pres_d, d_loc, n_sub_i = np.unique(d_m, return_inverse=True, return_counts=True)
+        if len(pres_d) < 2:
+            continue
+        order_m = np.argsort(idx_m, kind="mergesort")
+        idx_ms = idx_m[order_m]
+        dl_ms = d_loc[order_m]
+        S_don = np.zeros((len(pres_d), G), dtype=np.float64)
+        for c0 in range(0, len(idx_ms), chunk_size):
+            c1 = min(c0 + chunk_size, len(idx_ms))
+            blk = X_expr[idx_ms[c0:c1]]
+            dc = dl_ms[c0:c1]
+            if sp.issparse(blk):
+                if not sp.isspmatrix_csr(blk):
+                    blk = blk.tocsr()
+                Sc = sp.csr_matrix(
+                    (np.ones(c1 - c0, dtype=np.float64), (dc, np.arange(c1 - c0, dtype=np.int32))),
+                    shape=(len(pres_d), c1 - c0),
+                )
+                S_don += np.asarray((Sc @ blk.astype(np.float64)).toarray(), dtype=np.float64)
+            else:
+                np.add.at(S_don, dc, np.asarray(blk, dtype=np.float64))
+        Y_don = S_don / np.maximum(n_sub_i.astype(np.float64)[:, None], 1.0)
+        all_pos = np.all(Y_don > 1e-12, axis=0)
+        n_pos = int(np.sum(all_pos))
+        if n_pos >= 1:
+            log_Y = np.log(Y_don[:, all_pos])
+            lr = np.median(log_Y - np.mean(log_Y, axis=0)[None, :], axis=1)
+            for li, d_id in enumerate(pres_d):
+                log_sf_lists[int(d_id)].append((float(lr[li]), float(n_pos) * float(n_sub_i[li])))
+
+    E_global = np.zeros(D, dtype=np.float64)
+    N_global = np.zeros(D, dtype=np.float64)
+    np.add.at(E_global, donor_codes, L_cell)
+    np.add.at(N_global, donor_codes, 1.0)
+    E_mean = E_global / np.maximum(N_global, 1.0)
+    pos_e = E_mean > 1e-12
+    e_med = float(np.median(E_mean[pos_e])) if np.any(pos_e) else 1.0
+
+    sf = np.ones(D, dtype=np.float64)
+    for d in range(D):
+        pairs = log_sf_lists[d]
+        if pairs:
+            vals = np.array([p[0] for p in pairs], dtype=np.float64)
+            wts = np.array([p[1] for p in pairs], dtype=np.float64)
+            ord_v = np.argsort(vals)
+            cw = np.cumsum(wts[ord_v])
+            sf[d] = math.exp(float(vals[ord_v[min(int(np.searchsorted(cw, 0.5 * cw[-1])), len(vals) - 1)]]))
+        elif E_mean[d] > 1e-12:
+            sf[d] = E_mean[d] / max(e_med, 1e-12)
+    pos_sf = sf > 1e-12
+    if np.any(pos_sf):
+        sf /= max(float(np.median(sf[pos_sf])), 1e-12)
+    return np.maximum(sf, 1e-6), L_cell, True
 
 def _stream_leaf_sufficient_stats(
     X_expr,
@@ -121,6 +248,7 @@ def _stream_leaf_sufficient_stats(
     n_pres: int,
     n_sub: np.ndarray,
     chunk_size: int = 8192,
+    donor_scale: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """
     Exact streamed sparse sufficient-statistic GCV-ridge residualization & donor means.
@@ -168,6 +296,8 @@ def _stream_leaf_sufficient_stats(
                 blk = blk.astype(np.float64)
             if blk.nnz > 0 and not np.all(np.isfinite(blk.data)):
                 raise ValueError("X_expr contains NaN or infinite values.")
+            if donor_scale is not None:
+                blk = sp.diags(donor_scale[dc]) @ blk
             y_sum += np.asarray(blk.sum(axis=0, dtype=np.float64), dtype=np.float64).ravel()
             sum_y2 += float(np.dot(blk.data, blk.data))
             if r_k > 0:
@@ -181,6 +311,8 @@ def _stream_leaf_sufficient_stats(
             arr = np.asarray(blk, dtype=np.float64)
             if not np.all(np.isfinite(arr)):
                 raise ValueError("X_expr contains NaN or infinite values.")
+            if donor_scale is not None:
+                arr = arr * donor_scale[dc, None]
             y_sum += np.sum(arr, axis=0)
             sum_y2 += float(np.sum(arr * arr))
             if r_k > 0:
@@ -243,10 +375,11 @@ def test_intrinsic_state_shift(
     batch_strata: np.ndarray | None,
     target_is_categorical: bool,
     alpha: float = 0.05,
-    n_draws: int = 250,
+    n_draws: int = 1000,
     seed: int = 0,
     device: str = "auto",
     sample_blocks: np.ndarray | None = None,
+    exposure_norm: str = "median_ratio",
 ) -> IntrinsicShiftResult:
     """
     Streamed Sparse Sufficient-Statistic Intrinsic State-Shift & Gene Attribution:
@@ -288,9 +421,10 @@ def test_intrinsic_state_shift(
 
     if use_perm:
         regime = "exact_stratified_permutation"
-        B_target = min(B, max(b_exact - 2, 1))
+        enum_cap = 4 * B
+        B_target = max(b_exact - 2, 1) if b_exact <= enum_cap else B
         perm_draws = generate_stratified_permutations(
-            x_target_for_perm, batch_strata, B_target, rng, sample_blocks=sample_blocks
+            x_target_for_perm, batch_strata, B_target, rng, sample_blocks=sample_blocks, exact_enum_cap=enum_cap
         )
         B_eff = int(perm_draws.shape[0])
         if q == 1:
@@ -334,6 +468,10 @@ def test_intrinsic_state_shift(
     leaf_starts = np.searchsorted(leaf_sorted, np.arange(M), side="left")
     leaf_ends = np.searchsorted(leaf_sorted, np.arange(M), side="right")
 
+    donor_sf, L_cell, exposure_norm_applied = _scan_expression_exposure(
+        X_expr, qm.donor_codes, qm.cell_leaf_hard, D, M, exposure_norm=exposure_norm
+    )
+
     for m in range(M):
         ls, le = int(leaf_starts[m]), int(leaf_ends[m])
         if le - ls < 2:
@@ -341,6 +479,20 @@ def test_intrinsic_state_shift(
         idx_m = leaf_order[ls:le]
         d_m = qm.donor_codes[idx_m]
         pres_donors, d_local, n_sub_int = np.unique(d_m, return_inverse=True, return_counts=True)
+        donor_scale = None
+        if donor_sf is not None:
+            T_don = np.zeros(len(pres_donors), dtype=np.float64)
+            np.add.at(T_don, d_local, L_cell[idx_m])
+            pos_don = T_don > 1e-12
+            if not np.all(pos_don):
+                keep_cell = pos_don[d_local]
+                idx_m = idx_m[keep_cell]
+                if len(idx_m) < 2:
+                    continue
+                d_m = qm.donor_codes[idx_m]
+                pres_donors, d_local, n_sub_int = np.unique(d_m, return_inverse=True, return_counts=True)
+            sf_loc = donor_sf[pres_donors]
+            donor_scale = float(np.median(sf_loc)) / sf_loc
         n_pres = len(pres_donors)
         if n_pres < q + 2:
             continue
@@ -353,13 +505,21 @@ def test_intrinsic_state_shift(
 
         # Exact streamed sparse sufficient statistics (ZERO dense n_m x G allocation!)
         Z_m = Z[idx_m].astype(np.float64, copy=False)
-        R_bar, ss_within = _stream_leaf_sufficient_stats(X_expr, idx_m, Z_m, d_local, n_pres, n_sub)
+        R_bar, ss_within = _stream_leaf_sufficient_stats(
+            X_expr, idx_m, Z_m, d_local, n_pres, n_sub, donor_scale=donor_scale
+        )
 
-        # Contrast-blind Gauss-Markov WLS precision weights w_d = 1 / (bio_ratio + 1 / n_d)
-        n_cells_m = le - ls
+        # Contrast-blind Gauss-Markov WLS precision weights w_d = 1 / (bio_ratio + 1 / n_prec_d).
+        # For exposure-normalized matrices, technical variance scales with donor_scale / n_d,
+        # so effective sample precision is n_prec = n_sub / donor_scale (reduces identically
+        # to n_sub when donor_scale is None or depths are equal).
+        n_prec = (n_sub / donor_scale) if donor_scale is not None else n_sub
+        n_cells_m = len(idx_m)
         if n_cells_m > n_pres:
-            sum_s2_w = ss_within / float(n_cells_m - n_pres)
-            sw0 = np.sqrt(n_sub)
+            # Expected mean of donor_scale across within-donor cells scales ss_within by mean(donor_scale)
+            scale_mean = float(np.sum(n_sub * donor_scale) / float(n_cells_m)) if donor_scale is not None else 1.0
+            sum_s2_w = (ss_within / max(scale_mean, 1e-12)) / float(n_cells_m - n_pres)
+            sw0 = np.sqrt(n_prec)
             X0_0 = X0[pres_donors] * sw0[:, None]
             U0_0, s0_0, _ = np.linalg.svd(X0_0, full_matrices=False)
             r0_0 = int(np.sum(s0_0 > (1e-10 * float(s0_0[0]) if len(s0_0) > 0 else 0.0)))
@@ -368,11 +528,11 @@ def test_intrinsic_state_shift(
             R_n0 = R_w0 - Q0_0 @ (Q0_0.T @ R_w0)
             ss_n0 = float(np.sum(R_n0 * R_n0))
             df_n0 = max(float(n_pres - r0_0), 1.0)
-            tr_n_proj = max(float(np.sum(n_sub)) - float(np.sum((sw0[:, None] * Q0_0) ** 2)), 1.0)
+            tr_n_proj = max(float(np.sum(n_prec)) - float(np.sum((sw0[:, None] * Q0_0) ** 2)), 1.0)
             bio_ratio = max((ss_n0 - df_n0 * sum_s2_w) / max(tr_n_proj * max(sum_s2_w, 1e-12), 1e-12), 0.0)
         else:
             bio_ratio = 0.0
-        w_sub = 1.0 / (bio_ratio + 1.0 / n_sub)
+        w_sub = 1.0 / (bio_ratio + 1.0 / n_prec)
         w_sub /= max(float(np.mean(w_sub)), 1e-12)
         sw = np.sqrt(w_sub)
 
@@ -730,4 +890,5 @@ def test_intrinsic_state_shift(
         gene_fdr=gene_fdr,
         q_star=float(alpha),
         calibration_regime=regime,
+        exposure_norm_applied=bool(exposure_norm_applied),
     )
