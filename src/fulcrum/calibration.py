@@ -2,6 +2,7 @@
 from __future__ import annotations
 import math
 import numpy as np
+import scipy.sparse as sp
 from scipy.stats import t as student_t, f as f_dist
 from .glmm import NullOnlyFit, laplace_score_newton, smyth_eb_shrink
 from .gauge import stage2_asymmetric_eb_gauge_batch, _cauchy_mode_batch, _multivariate_cauchy_mode_batch
@@ -173,6 +174,65 @@ def weighted_bh_qvals(pvals: np.ndarray, weights: np.ndarray | None = None) -> n
     return q
 
 
+def grenander_lfdr(pvals: np.ndarray) -> np.ndarray:
+    """
+    Monotone Grenander local FDR estimator from the least concave majorant (LCM) of the empirical
+    p-value CDF: lfdr_m = min(1, 1 / f_G(p_m)), where f_G is the left derivative of the LCM.
+    Strictly alpha-independent and monotone; by concavity of the LCM, f_G(p_(k)) <= F_LCM(p_(k)) / p_(k)
+    = 1 / q_(k)^BH, so lfdr_m >= q_m^BH for every leaf m (guaranteeing zero global-null FWER inflation
+    under any convex cell-level posterior projection sum_m P_im * lfdr_m).
+    """
+    raw = np.asarray(pvals, dtype=np.float64)
+    p = np.where(np.isfinite(raw), np.clip(raw, 0.0, 1.0), 1.0)
+    M = len(p)
+    if M == 0:
+        return np.array([], dtype=np.float64)
+    if M == 1:
+        return p.copy()
+    order = np.argsort(p, kind="mergesort")
+    ps = p[order]
+    xs = [0.0]
+    ys = [0.0]
+    i = 0
+    while i < M:
+        j = i + 1
+        while j < M and ps[j] == ps[i]:
+            j += 1
+        x_cur = float(ps[i])
+        y_cur = float(j) / float(M)
+        if x_cur > 0.0:
+            while len(xs) >= 2 and (ys[-1] - ys[-2]) * (x_cur - xs[-1]) <= (y_cur - ys[-1]) * (xs[-1] - xs[-2]):
+                xs.pop()
+                ys.pop()
+            xs.append(x_cur)
+            ys.append(y_cur)
+        else:
+            ys[0] = y_cur
+        i = j
+    if xs[-1] < 1.0:
+        while len(xs) >= 2 and (ys[-1] - ys[-2]) * (1.0 - xs[-1]) <= (1.0 - ys[-1]) * (xs[-1] - xs[-2]):
+            xs.pop()
+            ys.pop()
+        xs.append(1.0)
+        ys.append(1.0)
+
+    lfdr_s = np.empty(M, dtype=np.float64)
+    seg = 0
+    n_seg = len(xs) - 1
+    for k in range(M):
+        pk = ps[k]
+        if pk <= 0.0:
+            lfdr_s[k] = 0.0
+            continue
+        while seg < n_seg - 1 and pk > xs[seg + 1]:
+            seg += 1
+        slope = (ys[seg + 1] - ys[seg]) / max(xs[seg + 1] - xs[seg], 1e-30)
+        lfdr_s[k] = min(1.0, 1.0 / max(slope, 1e-30))
+    out = np.empty(M, dtype=np.float64)
+    out[order] = np.clip(lfdr_s, 0.0, 1.0)
+    return out
+
+
 def _empirical_pvals_pooled(obs_vals: np.ndarray, null_mat: np.ndarray) -> np.ndarray:
     """
     Exact Phipson-Smyth pooled empirical p-values with IEEE-754 tie tolerance (1e-12):
@@ -255,15 +315,120 @@ def correlated_sure_witness_batch(
     return best_lam, best_beta, best_se, t_sure
 
 
+def _as_block_csr(G_mat):
+    """Convert a dense or sparse (n_units, D) block-incidence matrix to CSR for O(D * M) aggregation."""
+    return G_mat if sp.isspmatrix_csr(G_mat) else sp.csr_matrix(G_mat, dtype=np.float64)
+
+
+def _trace_k_c0_sq(
+    Wd: np.ndarray,            # (D, M)
+    X0: np.ndarray,            # (D, P0)
+    X0W0X0_inv: np.ndarray,    # (M, P0, P0)
+    X0_pairs: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute tr((K (X0^T diag(Wd) X0))^2) for every leaf m in [0, M) without forming (D, D) matrices."""
+    _, M = Wd.shape
+    P0 = X0.shape[1]
+    if P0 == 0:
+        return np.zeros(M, dtype=np.float64)
+    if X0_pairs is not None:
+        C0 = (Wd.T @ X0_pairs).reshape(M, P0, P0)
+        KC0 = np.matmul(X0W0X0_inv, C0)
+        return np.sum(KC0 * np.swapaxes(KC0, 1, 2), axis=(1, 2))
+    out = np.empty(M, dtype=np.float64)
+    for m in range(M):
+        c_m = (X0 * Wd[:, m : m + 1]).T @ X0
+        kc_m = X0W0X0_inv[m] @ c_m
+        out[m] = float(np.sum(kc_m * kc_m.T))
+    return out
+
+
+def _bell_mccaffrey_df_wls_1dof(
+    W0: np.ndarray,            # (D, M)
+    x_orth: np.ndarray,        # (Bb, D, M)
+    X0: np.ndarray,            # (D, P0)
+    X0W0X0_inv: np.ndarray,    # (M, P0, P0)
+    info: np.ndarray,          # (Bb, M)
+    h0_raw: np.ndarray,        # (D, M)
+    w_hc: np.ndarray,          # (Bb, D, M)
+    inv_1mh: np.ndarray,       # (Bb, D, M)
+    df_cap: float,
+    X0_pairs: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exact Bell-McCaffrey (2002) Satterthwaite df_BM = tr(G)^2 / tr(G^2) for unblocked 1-DoF HC2."""
+    Bb, _, M = w_hc.shape
+    d_val = w_hc * inv_1mh
+    h_raw = np.clip(h0_raw[None, :, :] + w_hc, 0.0, 1.0)
+    tr_g = np.sum(d_val * (1.0 - h_raw), axis=1)  # (Bb, M)
+    df_bm = np.empty((Bb, M), dtype=np.float64)
+    for bi in range(Bb):
+        d_b = d_val[bi]
+        wd_b = W0 * d_b
+        tr_c0 = _trace_k_c0_sq(wd_b, X0, X0W0X0_inv, X0_pairs=X0_pairs)
+        v0 = (wd_b * x_orth[bi]).T @ X0 / np.sqrt(info[bi])[:, None]  # (M, P0)
+        kv0 = np.matmul(X0W0X0_inv, v0[:, :, None])[:, :, 0]
+        v0kv0 = np.sum(v0 * kv0, axis=1)
+        tu = np.sum(d_b * w_hc[bi], axis=0) ** 2
+        tr2_g = np.sum(d_b * d_b * (1.0 - 2.0 * h_raw[bi]), axis=0) + tr_c0 + 2.0 * v0kv0 + tu
+        df_bm[bi] = np.clip((tr_g[bi] * tr_g[bi]) / np.maximum(tr2_g, 1e-30), 1.0, df_cap)
+    return df_bm
+
+
+def _bell_mccaffrey_df_wls_omnibus(
+    W0: np.ndarray,            # (D, M)
+    Xp_orth: np.ndarray,       # (Bb, D, q, M)
+    X0: np.ndarray,            # (D, P0)
+    X0W0X0_inv: np.ndarray,    # (M, P0, P0)
+    Info_inv: np.ndarray,      # (Bb, M, q, q)
+    h0_raw: np.ndarray,        # (D, M)
+    h_p: np.ndarray,           # (Bb, D, M)
+    inv_1mh: np.ndarray,       # (Bb, D, M)
+    df_cap: float,
+    X0_pairs: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exact Bell-McCaffrey (2002) Satterthwaite df_BM = tr(G)^2 / tr(G^2) for unblocked q-DoF HC2."""
+    Bb, _, n_q, M = Xp_orth.shape
+    P0 = X0.shape[1]
+    d_val = h_p * inv_1mh
+    h_raw = np.clip(h0_raw[None, :, :] + h_p, 0.0, 1.0)
+    tr_g = np.sum(d_val * (1.0 - h_raw), axis=1)
+    df_bm = np.empty((Bb, M), dtype=np.float64)
+    for bi in range(Bb):
+        d_b = d_val[bi]
+        wd_b = W0 * d_b
+        xp_b = Xp_orth[bi]
+        tr_c0 = _trace_k_c0_sq(wd_b, X0, X0W0X0_inv, X0_pairs=X0_pairs)
+        C01 = np.empty((M, P0, n_q), dtype=np.float64)
+        for jq in range(n_q):
+            C01[:, :, jq] = (wd_b * xp_b[:, jq, :]).T @ X0
+        KC01 = np.matmul(X0W0X0_inv, C01)
+        C01I = np.matmul(C01, Info_inv[bi])
+        tr_01 = np.sum(KC01 * C01I, axis=(1, 2))
+        C1 = np.empty((M, n_q, n_q), dtype=np.float64)
+        for jq in range(n_q):
+            wd_j = wd_b * xp_b[:, jq, :]
+            for kq in range(jq, n_q):
+                val = np.sum(wd_j * xp_b[:, kq, :], axis=0)
+                C1[:, jq, kq] = val
+                C1[:, kq, jq] = val
+        IC1 = np.matmul(Info_inv[bi], C1)
+        tr_c1 = np.sum(IC1 * np.swapaxes(IC1, 1, 2), axis=(1, 2))
+        tr2_g = np.sum(d_b * d_b * (1.0 - 2.0 * h_raw[bi]), axis=0) + tr_c0 + 2.0 * tr_01 + tr_c1
+        df_bm[bi] = np.clip((tr_g[bi] * tr_g[bi]) / np.maximum(tr2_g, 1e-30), 1.0, df_cap)
+    return df_bm
+
+
 def _block_contrast_leverage_1dof(
-    G_mat: np.ndarray,
+    G_mat,
     W0: np.ndarray,
     x_orth: np.ndarray,
     X0: np.ndarray,
     X0W0X0_inv: np.ndarray,
     info: np.ndarray,
     w_blk: np.ndarray,
-) -> np.ndarray:
+    return_bm: bool = False,
+    df_cap: float | None = None,
+):
     """
     Contrast-space Rayleigh-quotient block leverage in [0, 0.90] for 1-DoF cluster HC2.
 
@@ -273,59 +438,148 @@ def _block_contrast_leverage_1dof(
     This is the scalar contrast-specific analogue of Pustejovsky & Tipton (2018) CR2 handling
     of absorbed fixed effects: it equals G_mat @ h_full when X0 and x are block-constant, and
     remains bounded in [0, 1] when X0 includes block fixed effects.
+
+    Uses sparse CSR block aggregation (O(D * M * P0) instead of dense O(n_units * D * M * P0))
+    and pairwise batched matmul. When return_bm=True, also returns exact Bell-McCaffrey /
+    Pustejovsky-Tipton Satterthwaite df_BM = tr(G)^2 / tr(G^2).
     """
     Bb, _, M = x_orth.shape
-    n_units = G_mat.shape[0]
+    G_sp = _as_block_csr(G_mat)
+    n_units = G_sp.shape[0]
     P0 = X0.shape[1]
-    Wx = W0[None, :, :] * x_orth  # (Bb, D, M)
-    h0_num = np.empty((Bb, n_units, M), dtype=np.float64)
-    m_step = max(1, int(2_000_000 // max(n_units * P0, 1)))
+    cap_df = max(float(n_units - 2), 1.0) if df_cap is None else float(df_cap)
+    h_cap = np.empty((Bb, n_units, M), dtype=np.float64)
+    df_bm = np.empty((Bb, M), dtype=np.float64) if return_bm else None
+    m_step = max(1, int(2_000_000 // max(n_units * max(P0, 1), 1)))
     for bi in range(Bb):
         for m0 in range(0, M, m_step):
             m1 = min(m0 + m_step, M)
-            A_sub = np.tensordot(G_mat, Wx[bi, :, m0:m1, None] * X0[:, None, :], axes=(1, 0))
-            QA = np.matmul(X0W0X0_inv[m0:m1][None], A_sub[..., None])[..., 0]
-            h0_num[bi, :, m0:m1] = np.maximum(np.sum(A_sub * QA, axis=2), 0.0)
-    h0_num /= info[:, None, :]
-    return np.clip(np.where(w_blk > 1e-12, h0_num / np.maximum(w_blk, 1e-12) + w_blk, 0.0), 0.0, 0.90)
+            mc = m1 - m0
+            Wx_sub = W0[:, m0:m1] * x_orth[bi, :, m0:m1]  # (D, mc)
+            A_p = np.empty((P0, n_units, mc), dtype=np.float64)
+            for p in range(P0):
+                A_p[p] = G_sp @ (Wx_sub * X0[:, p : p + 1])
+            A_t = np.ascontiguousarray(A_p.transpose(2, 1, 0))  # (mc, n_units, P0)
+            K_sub = X0W0X0_inv[m0:m1]  # (mc, P0, P0)
+            QA = np.matmul(A_t, K_sub)  # (mc, n_units, P0)
+            h0_sub = np.maximum(np.sum(A_t * QA, axis=2), 0.0).T / info[bi, None, m0:m1]  # (n_units, mc)
+            w_sub = w_blk[bi, :, m0:m1]
+            act = w_sub > 1e-12
+            h_raw_sub = np.where(act, h0_sub / np.maximum(w_sub, 1e-12) + w_sub, 0.0)
+            h_cap_sub = np.clip(h_raw_sub, 0.0, 0.90)
+            h_cap[bi, :, m0:m1] = h_cap_sub
+            if return_bm and df_bm is not None:
+                inv_sub = np.where(act, 1.0 / (1.0 - h_cap_sub), 0.0)  # (n_units, mc)
+                s_sub = w_sub * inv_sub
+                h_raw_c = np.clip(h_raw_sub, 0.0, 1.0)
+                tr_g = np.sum(s_sub * (1.0 - h_raw_c), axis=0)
+                wt_a = inv_sub.T / info[bi, m0:m1, None]  # (mc, n_units)
+                C0_b = np.matmul(np.swapaxes(A_t, 1, 2), A_t * wt_a[:, :, None])  # (mc, P0, P0)
+                KC0 = np.matmul(K_sub, C0_b)
+                tr_c0 = np.sum(KC0 * np.swapaxes(KC0, 1, 2), axis=(1, 2))
+                wt_v = s_sub.T / np.sqrt(info[bi, m0:m1, None])
+                v0_b = np.sum(A_t * wt_v[:, :, None], axis=1)  # (mc, P0)
+                kv0 = np.matmul(K_sub, v0_b[:, :, None])[:, :, 0]
+                v0kv0 = np.sum(v0_b * kv0, axis=1)
+                tu = np.sum(s_sub * w_sub, axis=0) ** 2
+                tr2_g = np.sum(s_sub * s_sub * (1.0 - 2.0 * h_raw_c), axis=0) + tr_c0 + 2.0 * v0kv0 + tu
+                df_bm[bi, m0:m1] = np.clip((tr_g * tr_g) / np.maximum(tr2_g, 1e-30), 1.0, cap_df)
+    if return_bm:
+        return h_cap, df_bm
+    return h_cap
 
 
 def _block_contrast_leverage_omnibus(
-    G_mat: np.ndarray,
+    G_mat,
     W0: np.ndarray,
     Xp_orth: np.ndarray,
     X0: np.ndarray,
     X0W0X0_inv: np.ndarray,
     Info_inv: np.ndarray,
     w_g: np.ndarray,
-) -> np.ndarray:
+    return_bm: bool = False,
+    df_cap: float | None = None,
+):
     """
     Trace-averaged contrast-space block leverage in [0, 0.90] for q-DoF omnibus cluster HC2.
 
     Satisfies E[u_g^T I^{-1} u_g] = sigma^2 * (q * w_g) * (1 - h_g), where
       h_g = (tr(I^{-1} A_g^T (X0^T W0 X0)^{-1} A_g) + tr((I^{-1} S_g)^2)) / (q * w_g),
     matching the 1-DoF Rayleigh quotient when q = 1 and remaining in [0, 1] under block fixed effects.
+
+    Uses sparse CSR block aggregation and pairwise batched matmul. When return_bm=True, also
+    returns exact Bell-McCaffrey / Pustejovsky-Tipton Satterthwaite df_BM = tr(G)^2 / tr(G^2).
     """
     Bb, _, n_q, M = Xp_orth.shape
-    n_units = G_mat.shape[0]
+    G_sp = _as_block_csr(G_mat)
+    n_units = G_sp.shape[0]
     P0 = X0.shape[1]
-    WXp = W0[None, :, None, :] * Xp_orth  # (Bb, D, n_q, M)
     qw_g = float(n_q) * w_g
-    h_num = np.empty((Bb, n_units, M), dtype=np.float64)
+    cap_df = max(float(n_units - n_q - 1), 1.0) if df_cap is None else float(df_cap)
+    h_cap = np.empty((Bb, n_units, M), dtype=np.float64)
+    df_bm = np.empty((Bb, M), dtype=np.float64) if return_bm else None
     m_step = max(1, int(2_000_000 // max(n_units * n_q * max(P0, n_q), 1)))
     for bi in range(Bb):
         for m0 in range(0, M, m_step):
             m1 = min(m0 + m_step, M)
-            T_sub = np.einsum("djm,dr->dmrj", WXp[bi, :, :, m0:m1], X0)
-            A_sub = np.tensordot(G_mat, T_sub, axes=(1, 0))
-            QA = np.matmul(X0W0X0_inv[m0:m1][None], A_sub)
-            B_mat = np.matmul(np.swapaxes(A_sub, 2, 3), QA)
-            t0 = np.maximum(np.einsum("mjk,gmjk->gm", Info_inv[bi, m0:m1], B_mat), 0.0)
-            S_sub = np.tensordot(G_mat, np.einsum("djm,dkm->dmjk", WXp[bi, :, :, m0:m1], Xp_orth[bi, :, :, m0:m1]), axes=(1, 0))
-            IS = np.matmul(Info_inv[bi, m0:m1][None], S_sub)
-            tp = np.maximum(np.einsum("gmik,gmki->gm", IS, IS), 0.0)
-            h_num[bi, :, m0:m1] = t0 + tp
-    return np.clip(np.where(qw_g > 1e-12, h_num / np.maximum(qw_g, 1e-12), 0.0), 0.0, 0.90)
+            mc = m1 - m0
+            K_sub = X0W0X0_inv[m0:m1]        # (mc, P0, P0)
+            Ii_sub = Info_inv[bi, m0:m1]     # (mc, q, q)
+            xp_sub = Xp_orth[bi, :, :, m0:m1]  # (D, q, mc)
+            w_sub = W0[:, m0:m1]
+            # Build A_m (mc, n_units, P0, q) and S_m (mc, n_units, q, q) via sparse CSR O(D * mc)
+            A_buf = np.empty((P0, n_q, n_units, mc), dtype=np.float64)
+            S_buf = np.empty((n_q, n_q, n_units, mc), dtype=np.float64)
+            for jq in range(n_q):
+                wxp_j = w_sub * xp_sub[:, jq, :]  # (D, mc)
+                for p in range(P0):
+                    A_buf[p, jq] = G_sp @ (wxp_j * X0[:, p : p + 1])
+                for kq in range(jq, n_q):
+                    s_jk = G_sp @ (wxp_j * xp_sub[:, kq, :])
+                    S_buf[jq, kq] = s_jk
+                    S_buf[kq, jq] = s_jk
+            A_m = np.ascontiguousarray(A_buf.transpose(3, 2, 0, 1))  # (mc, n_units, P0, q)
+            S_m = np.ascontiguousarray(S_buf.transpose(3, 2, 0, 1))  # (mc, n_units, q, q)
+            QA = np.matmul(K_sub[:, None], A_m)                      # (mc, n_units, P0, q)
+            B_m = np.matmul(np.swapaxes(A_m, 2, 3), QA)              # (mc, n_units, q, q)
+            IB = np.matmul(Ii_sub[:, None], B_m)
+            t0 = np.maximum(np.trace(IB, axis1=2, axis2=3), 0.0)     # (mc, n_units)
+            IS = np.matmul(Ii_sub[:, None], S_m)                     # (mc, n_units, q, q)
+            IS2 = np.matmul(IS, IS)
+            tp = np.maximum(np.trace(IS2, axis1=2, axis2=3), 0.0)    # (mc, n_units)
+            h_num_t = t0 + tp                                        # (mc, n_units)
+            qw_t = qw_g[bi, :, m0:m1].T                              # (mc, n_units)
+            act_t = qw_t > 1e-12
+            h_raw_t = np.where(act_t, h_num_t / np.maximum(qw_t, 1e-12), 0.0)
+            h_cap_t = np.clip(h_raw_t, 0.0, 0.90)
+            h_cap[bi, :, m0:m1] = h_cap_t.T
+            if return_bm and df_bm is not None:
+                inv_t = np.where(act_t, 1.0 / (1.0 - h_cap_t), 0.0)  # (mc, n_units)
+                tr_g = np.sum(inv_t * np.maximum(qw_t - h_num_t, 0.0), axis=1)
+                inv2 = inv_t * inv_t
+                tr_s2 = np.sum(inv2 * tp, axis=1)
+                tr_is_ib = np.sum(IS * np.swapaxes(IB, 2, 3), axis=(2, 3))
+                tr_is3 = np.sum(IS2 * np.swapaxes(IS, 2, 3), axis=(2, 3))
+                tr_sq = np.sum(inv2 * (tr_is_ib + tr_is3), axis=1)
+                AI = np.matmul(A_m, Ii_sub[:, None]) * inv_t[:, :, None, None]  # (mc, n_units, P0, q)
+                AI_f = np.swapaxes(AI, 1, 2).reshape(mc, P0, n_units * n_q)
+                A_f = np.swapaxes(A_m, 1, 2).reshape(mc, P0, n_units * n_q)
+                C0_b = np.matmul(AI_f, np.swapaxes(A_f, 1, 2))
+                KC0 = np.matmul(K_sub, C0_b)
+                tr_c0 = np.sum(KC0 * np.swapaxes(KC0, 1, 2), axis=(1, 2))
+                S_f = S_m.reshape(mc, n_units * n_q, n_q)
+                C01_b = np.matmul(AI_f, S_f)
+                KC01 = np.matmul(K_sub, C01_b)
+                C01I = np.matmul(C01_b, Ii_sub)
+                tr_01 = np.sum(KC01 * C01I, axis=(1, 2))
+                C1_b = np.matmul(np.swapaxes(S_f, 1, 2), (IS * inv_t[:, :, None, None]).reshape(mc, n_units * n_q, n_q))
+                IC1 = np.matmul(Ii_sub, C1_b)
+                tr_c1 = np.sum(IC1 * np.swapaxes(IC1, 1, 2), axis=(1, 2))
+                tr2_g = tr_s2 - 2.0 * tr_sq + tr_c0 + 2.0 * tr_01 + tr_c1
+                df_bm[bi, m0:m1] = np.clip((tr_g * tr_g) / np.maximum(tr2_g, 1e-30), 1.0, cap_df)
+    if return_bm:
+        return h_cap, df_bm
+    return h_cap
 
 
 def run_exchangeable_da_inference(
@@ -374,59 +628,89 @@ def run_exchangeable_da_inference(
     XtWX0 = np.einsum("dp,dm,dq->mpq", X0, W0, X0, optimize=True)
     tr_s = np.maximum(np.trace(XtWX0, axis1=1, axis2=2) / max(P0, 1), 1.0)
     X0W0X0_inv = np.linalg.inv(XtWX0 + (1e-7 * tr_s)[:, None, None] * np.eye(P0)[None, :, :])
-    h0_mat = np.clip(np.einsum("dp,mpq,dq->dm", X0, X0W0X0_inv, X0, optimize=True) * W0, 0.0, 0.90)
+    h0_raw = np.maximum(np.einsum("dp,mpq,dq->dm", X0, X0W0X0_inv, X0, optimize=True) * W0, 0.0)
+    h0_mat = np.clip(h0_raw, 0.0, 0.90)
+    X0_pairs = (X0[:, :, None] * X0[:, None, :]).reshape(D, P0 * P0) if (0 < P0 and P0 * P0 <= 4096) else None
 
-    # Precompute cluster aggregation indices when sample_blocks is provided
+    # Precompute sparse CSR cluster summation matrix when sample_blocks is provided
     has_blocks = sample_blocks is not None
     if has_blocks:
         _, blk_inv = np.unique(np.asarray(sample_blocks), return_inverse=True)
         n_units = int(blk_inv.max()) + 1
-        # Sparse (n_units, D) cluster summation matrix
-        G_mat = np.zeros((n_units, D), dtype=np.float64)
-        G_mat[blk_inv, np.arange(D)] = 1.0
+        G_mat = sp.csr_matrix(
+            (np.ones(D, dtype=np.float64), (blk_inv, np.arange(D, dtype=np.int64))),
+            shape=(n_units, D),
+        )
     else:
         blk_inv = np.arange(D, dtype=np.int64)
         n_units = D
         G_mat = None
+
+    def _agg_blocks(arr: np.ndarray) -> np.ndarray:
+        """Sum (Bb, D, ...) along axis 1 into (Bb, n_units, ...) via sparse CSR G_mat."""
+        assert G_mat is not None
+        Bb_a = arr.shape[0]
+        tail = arr.shape[2:]
+        flat = int(np.prod(tail)) if tail else 1
+        out = np.empty((Bb_a, n_units, flat), dtype=np.float64)
+        for bi in range(Bb_a):
+            out[bi] = G_mat @ np.ascontiguousarray(arr[bi]).reshape(D, flat)
+        return out.reshape((Bb_a, n_units) + tail)
 
     # Precompute nuisance-projected observed score residual r0_obs (D, M)
     X0sr_obs = np.einsum("dp,dm->mp", X0, sr_obs, optimize=True)
     g0_obs = np.einsum("mpq,mq->mp", X0W0X0_inv, X0sr_obs, optimize=True)
     r0_obs = sr_obs - W0 * (X0 @ g0_obs.T)  # (D, M)
 
+    def _prepare_1dof_design(x_blk: np.ndarray) -> tuple:
+        X0Wx = np.einsum("dp,dm,bd->bmp", X0, W0, x_blk, optimize=True)
+        gamma = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0Wx, optimize=True)
+        x_orth = x_blk[:, :, None] - np.einsum("dp,bmp->bdm", X0, gamma, optimize=True)
+        wx_orth = W0[None, :, :] * x_orth
+        info = np.maximum(np.sum(wx_orth * x_orth, axis=1), 1e-12)  # (Bb, M)
+        w_hc = (wx_orth * x_orth) / info[:, None, :]
+        if has_blocks and G_mat is not None:
+            w_blk = _agg_blocks(w_hc)
+            h_blk, df_des = _block_contrast_leverage_1dof(
+                G_mat, W0, x_orth, X0, X0W0X0_inv, info, w_blk, return_bm=True, df_cap=df_full
+            )
+            inv_1mh = 1.0 / (1.0 - h_blk)
+            sqrt_inv_1mh = np.sqrt(inv_1mh)
+        else:
+            h_full = np.clip(h0_mat[None, :, :] + w_hc, 0.0, 0.90)
+            inv_1mh = 1.0 / (1.0 - h_full)
+            sqrt_inv_1mh = np.sqrt(inv_1mh)
+            df_des = _bell_mccaffrey_df_wls_1dof(
+                W0, x_orth, X0, X0W0X0_inv, info, h0_raw, w_hc, inv_1mh, df_full, X0_pairs=X0_pairs
+            )
+        return x_orth, wx_orth, info, inv_1mh, sqrt_inv_1mh, df_des
+
     def _eval_1dof_block(
         x_blk: np.ndarray,        # (Bb, D)
         r0_blk: np.ndarray,       # (Bb, D, M)
         sr_blk: np.ndarray,       # (Bb, D, M)
+        cached_design: tuple | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Evaluate 1-DoF Smyth-HC2 + Welch-Satterthwaite score statistics on a block of Bb draws."""
-        X0Wx = np.einsum("dp,dm,bd->bmp", X0, W0, x_blk, optimize=True)
-        gamma = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0Wx, optimize=True)
-        x_orth = x_blk[:, :, None] - np.einsum("dp,bmp->bdm", X0, gamma, optimize=True)
-        info = np.maximum(np.sum(W0[None, :, :] * x_orth * x_orth, axis=1), 1e-12)  # (Bb, M)
+        """Evaluate 1-DoF Smyth-HC2 + Bell-McCaffrey Satterthwaite score statistics on a block of Bb draws."""
+        if cached_design is not None:
+            x_orth, wx_orth, info, inv_1mh, sqrt_inv_1mh, df_des = cached_design
+            nb_d = sr_blk.shape[0]
+            if df_des.shape[0] == 1 and nb_d > 1:
+                df_des = np.broadcast_to(df_des, (nb_d, M))
+        else:
+            x_orth, wx_orth, info, inv_1mh, sqrt_inv_1mh, df_des = _prepare_1dof_design(x_blk)
 
         score = np.sum(x_orth * sr_blk, axis=1)
         beta = score / info
-        r_full = r0_blk - beta[:, None, :] * (W0[None, :, :] * x_orth)
+        r_full = r0_blk - beta[:, None, :] * wx_orth
 
         if has_blocks and G_mat is not None:
-            # Cluster-summed HC2 (Cameron-Gelbach-Miller) with contrast-space block leverage
-            u_raw = x_orth * r_full  # (Bb, D, M)
-            u_blk = np.einsum("gd,bdm->bgm", G_mat, u_raw, optimize=True)  # (Bb, n_units, M)
-            w_blk = np.einsum("gd,bdm->bgm", G_mat, (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], optimize=True)
-            h_blk = _block_contrast_leverage_1dof(G_mat, W0, x_orth, X0, X0W0X0_inv, info, w_blk)
-            inv_1mh_g = 1.0 / (1.0 - h_blk)
-            a_hc = (u_blk * u_blk) * inv_1mh_g / info[:, None, :]
-            df_cap = max(float(n_units - 2), 1.0)
-            df_des = np.clip((np.sum(w_blk, axis=1) ** 2) / np.maximum(np.sum(w_blk * w_blk, axis=1), 1e-12) - 1.0, 1.0, df_cap)
-            Psi = (u_blk * np.sqrt(inv_1mh_g)) / info[:, None, :]
+            u_blk = _agg_blocks(x_orth * r_full)  # (Bb, n_units, M)
+            a_hc = (u_blk * u_blk) * inv_1mh / info[:, None, :]
+            Psi = (u_blk * sqrt_inv_1mh) / info[:, None, :]
         else:
-            h_full = np.clip(h0_mat[None, :, :] + (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], 0.0, 0.90)
-            inv_1mh = 1.0 / (1.0 - h_full)
             a_hc = (x_orth * x_orth) * (r_full * r_full) * inv_1mh / info[:, None, :]
-            w_hc = (W0[None, :, :] * x_orth * x_orth) / info[:, None, :]
-            df_des = np.clip((np.sum(w_hc, axis=1) ** 2) / np.maximum(np.sum(w_hc * w_hc, axis=1), 1e-12) - 1.0, 1.0, df_full)
-            Psi = (x_orth * r_full * np.sqrt(inv_1mh)) / info[:, None, :]
+            Psi = (x_orth * r_full * sqrt_inv_1mh) / info[:, None, :]
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
         phi_post = np.empty_like(phi_hc_raw)
@@ -440,46 +724,59 @@ def run_exchangeable_da_inference(
         Psi -= np.mean(Psi, axis=1, keepdims=True)
         return beta, se, Psi, df_tot
 
+    def _prepare_omnibus_design(Xp_blk: np.ndarray) -> tuple:
+        X0Wp = np.einsum("dp,dm,bdj->bmpj", X0, W0, Xp_blk, optimize=True)
+        gam = np.einsum("mpq,bmqj->bmpj", X0W0X0_inv, X0Wp, optimize=True)
+        Xp_orth = Xp_blk[:, :, :, None] - np.einsum("dp,bmpj->bdjm", X0, gam, optimize=True)  # (Bb, D, q, M)
+        Info_mat = np.einsum("dm,bdjm,bdkm->bmjk", W0, Xp_orth, Xp_orth, optimize=True)
+        tr_i = np.maximum(np.trace(Info_mat, axis1=2, axis2=3) / float(q), 1e-12)
+        Info_inv = np.linalg.inv(Info_mat + (1e-7 * tr_i)[:, :, None, None] * np.eye(q)[None, None, :, :])
+        Ix = np.einsum("bmjk,bdkm->bdjm", Info_inv, Xp_orth, optimize=True)
+        h_p = np.maximum(W0[None, :, :] * np.einsum("bdjm,bdjm->bdm", Xp_orth, Ix, optimize=True), 0.0)
+        if has_blocks and G_mat is not None:
+            w_g = _agg_blocks(h_p / float(q))
+            h_g, df_des = _block_contrast_leverage_omnibus(
+                G_mat, W0, Xp_orth, X0, X0W0X0_inv, Info_inv, w_g, return_bm=True, df_cap=df_full
+            )
+            inv_1mh = 1.0 / (1.0 - h_g)
+        else:
+            h_full = np.clip(h0_mat[None, :, :] + h_p, 0.0, 0.90)
+            inv_1mh = 1.0 / (1.0 - h_full)
+            df_des = _bell_mccaffrey_df_wls_omnibus(
+                W0, Xp_orth, X0, X0W0X0_inv, Info_inv, h0_raw, h_p, inv_1mh, df_full, X0_pairs=X0_pairs
+            )
+        return Xp_orth, Info_mat, Info_inv, inv_1mh, df_des
+
     def _eval_omnibus_block(
         Xp_blk: np.ndarray,       # (Bb, D, q)
         r0_blk: np.ndarray,       # (Bb, D, M)
         sr_blk: np.ndarray,       # (Bb, D, M)
+        cached_design: tuple | None = None,
     ) -> np.ndarray:
         """Evaluate exact q-DoF Smyth-HC2 omnibus Rao score F-tail pivot on a block of Bb draws."""
-        Bb = Xp_blk.shape[0]
-        # Project each target column orthogonal to X0: X_orth (Bb, D, q, M)
-        X0Wp = np.einsum("dp,dm,bdj->bmpj", X0, W0, Xp_blk, optimize=True)
-        gam = np.einsum("mpq,bmqj->bmpj", X0W0X0_inv, X0Wp, optimize=True)
-        Xp_orth = Xp_blk[:, :, :, None] - np.einsum("dp,bmpj->bdjm", X0, gam, optimize=True)  # (Bb, D, q, M)
-        # Fisher info matrix I_bm = sum_d W0_dm * x_orth_bdm x_orth_bdm^T -> (Bb, M, q, q)
-        Info_mat = np.einsum("dm,bdjm,bdkm->bmjk", W0, Xp_orth, Xp_orth, optimize=True)
-        tr_i = np.maximum(np.trace(Info_mat, axis1=2, axis2=3) / float(q), 1e-12)
-        Info_inv = np.linalg.inv(Info_mat + (1e-7 * tr_i)[:, :, None, None] * np.eye(q)[None, None, :, :])
-        # Score vector s_bm = sum_d x_orth_bdjm * sr_bdm -> (Bb, M, q)
+        Bb = sr_blk.shape[0]
+        if cached_design is not None:
+            Xp_orth, Info_mat, Info_inv, inv_1mh, df_des = cached_design
+            if Xp_orth.shape[0] == 1 and Bb > 1:
+                Xp_orth = np.broadcast_to(Xp_orth, (Bb, D, q, M))
+                Info_mat = np.broadcast_to(Info_mat, (Bb, M, q, q))
+                Info_inv = np.broadcast_to(Info_inv, (Bb, M, q, q))
+                df_des = np.broadcast_to(df_des, (Bb, M))
+        else:
+            Xp_orth, Info_mat, Info_inv, inv_1mh, df_des = _prepare_omnibus_design(Xp_blk)
+
         sc_vec = np.einsum("bdjm,bdm->bmj", Xp_orth, sr_blk, optimize=True)
         beta_vec = np.einsum("bmjk,bmk->bmj", Info_inv, sc_vec, optimize=True)  # (Bb, M, q)
-        # Full-model residual r_full & quadratic contrast leverage h_p
         r_full = r0_blk - W0[None, :, :] * np.einsum("bdjm,bmj->bdm", Xp_orth, beta_vec, optimize=True)
-        Ix = np.einsum("bmjk,bdkm->bdjm", Info_inv, Xp_orth, optimize=True)
-        h_p = np.maximum(W0[None, :, :] * np.einsum("bdjm,bdjm->bdm", Xp_orth, Ix, optimize=True), 0.0)
 
-        # Generalized HC2 trace dispersion phi_hc = (1/q) * sum_g (u_g^T I^{-1} u_g) / (1 - h_g)
         u_raw = Xp_orth * r_full[:, :, None, :]  # (Bb, D, q, M)
         if has_blocks and G_mat is not None:
-            u_g = np.einsum("gd,bdjm->bgjm", G_mat, u_raw, optimize=True)
-            w_g = np.einsum("gd,bdm->bgm", G_mat, h_p / float(q), optimize=True)
-            h_g = _block_contrast_leverage_omnibus(G_mat, W0, Xp_orth, X0, X0W0X0_inv, Info_inv, w_g)
+            u_g = _agg_blocks(u_raw)
             Iu_g = np.einsum("bmjk,bgkm->bgjm", Info_inv, u_g, optimize=True)
-            a_hc = np.maximum(np.einsum("bgjm,bgjm->bgm", u_g, Iu_g, optimize=True), 0.0) / (float(q) * (1.0 - h_g))
-            df_cap = max(float(n_units - q - 1), 1.0)
-            df_des = np.clip((np.sum(w_g, axis=1) ** 2) / np.maximum(np.sum(w_g * w_g, axis=1), 1e-12) - float(q), 1.0, df_cap)
+            a_hc = np.maximum(np.einsum("bgjm,bgjm->bgm", u_g, Iu_g, optimize=True), 0.0) * inv_1mh / float(q)
         else:
-            h_full = np.clip(h0_mat[None, :, :] + h_p, 0.0, 0.90)
-            inv_1mh = 1.0 / (1.0 - h_full)
             Iu = np.einsum("bmjk,bdkm->bdjm", Info_inv, u_raw, optimize=True)
             a_hc = np.maximum(np.einsum("bdjm,bdjm->bdm", u_raw, Iu, optimize=True), 0.0) * inv_1mh / float(q)
-            w_hc = h_p / float(q)
-            df_des = np.clip((np.sum(w_hc, axis=1) ** 2) / np.maximum(np.sum(w_hc * w_hc, axis=1), 1e-12) - float(q), 1.0, df_full)
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
         phi_post = np.empty_like(phi_hc_raw)
@@ -529,8 +826,11 @@ def run_exchangeable_da_inference(
     if q == 1:
         xp_obs = Xp_obs[:, 0]
         w_g_norm = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
-        # 1. Observed draw
-        b_obs, se_obs, Psi_obs, df_obs = _eval_1dof_block(xp_obs[None, :], r0_obs[None, :, :], sr_obs[None, :, :])
+        # 1. Observed draw (cache fixed design quantities when bootstrap reuses xp_obs across all draws)
+        obs_design_1 = _prepare_1dof_design(xp_obs[None, :])
+        b_obs, se_obs, Psi_obs, df_obs = _eval_1dof_block(
+            xp_obs[None, :], r0_obs[None, :, :], sr_obs[None, :, :], cached_design=obs_design_1
+        )
         c_obs, pi0_obs, eb_obs = stage2_asymmetric_eb_gauge_batch(b_obs, se_obs, null_leaf.df_total, v_tilde)
         beta_obs_adj = b_obs[0] + float(c_obs[0])
         t_leaf_obs = np.abs(beta_obs_adj / np.maximum(se_obs[0], 1e-12))
@@ -561,7 +861,9 @@ def run_exchangeable_da_inference(
                 r0_b = sr_b - W0[None, :, :] * np.einsum("dp,bmp->bdm", X0, g0_b, optimize=True)
                 x_b = np.broadcast_to(xp_obs[None, :], (nb, D))
 
-            b_b, se_b, Psi_b, df_b = _eval_1dof_block(x_b, r0_b, sr_b)
+            b_b, se_b, Psi_b, df_b = _eval_1dof_block(
+                x_b, r0_b, sr_b, cached_design=None if use_perm else obs_design_1
+            )
             c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm) if M > 1 else np.zeros(nb, dtype=np.float64)
             b_adj_b = b_b + c_b[:, None]
             t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
@@ -579,7 +881,10 @@ def run_exchangeable_da_inference(
         leaf_se = se_obs[0]
     else:
         # Multi-DoF omnibus score test (q >= 2 columns, e.g. 3+ level factor or spline)
-        obs_max_abs = _eval_omnibus_block(Xp_obs[None, :, :], r0_obs[None, :, :], sr_obs[None, :, :])[0]
+        obs_design_q = _prepare_omnibus_design(Xp_obs[None, :, :])
+        obs_max_abs = _eval_omnibus_block(
+            Xp_obs[None, :, :], r0_obs[None, :, :], sr_obs[None, :, :], cached_design=obs_design_q
+        )[0]
         null_max_abs = np.empty((B_eff, M), dtype=np.float64)
         for s0 in range(0, B_eff, B_blk):
             s1 = min(s0 + B_blk, B_eff)
@@ -600,7 +905,9 @@ def run_exchangeable_da_inference(
                 g0_b = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0sr_b, optimize=True)
                 r0_b = sr_b - W0[None, :, :] * np.einsum("dp,bmp->bdm", X0, g0_b, optimize=True)
                 Xp_b = np.broadcast_to(Xp_obs[None, :, :], (nb, D, q))
-            null_max_abs[s0:s1] = _eval_omnibus_block(Xp_b, r0_b, sr_b)
+            null_max_abs[s0:s1] = _eval_omnibus_block(
+                Xp_b, r0_b, sr_b, cached_design=None if use_perm else obs_design_q
+            )
 
         c_hat = 0.0
         pi0_hat = float(np.mean(obs_max_abs < np.median(null_max_abs)))
@@ -612,6 +919,7 @@ def run_exchangeable_da_inference(
     # Exact pooled empirical p-values + plain unweighted BH q-values (eliminates mega-scale mass-weighted BH explosion!)
     leaf_pval = _empirical_pvals_pooled(obs_max_abs, null_max_abs)
     leaf_fdr = weighted_bh_qvals(leaf_pval)
+    leaf_lfdr = np.maximum(grenander_lfdr(leaf_pval), leaf_fdr)
     leaf_sig = leaf_fdr <= alpha
 
     return {
@@ -626,6 +934,7 @@ def run_exchangeable_da_inference(
         "leaf_se": leaf_se,
         "leaf_pval": leaf_pval,
         "leaf_fdr": leaf_fdr,
+        "leaf_lfdr": leaf_lfdr,
         "leaf_sig": leaf_sig,
         "obs_max_abs": obs_max_abs,
     }

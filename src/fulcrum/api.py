@@ -18,8 +18,8 @@ from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
 class FulcrumResult:
     """Result container returned by fulcrum.fit() and fulcrum.fit_arrays()."""
     da_lfc: np.ndarray              # (N,) closure-invariant, EB-regularized log2 fold change (0 for multi-DoF omnibus)
-    da_fdr: np.ndarray              # (N,) calibrated MAP-leaf BH FDR
-    da_score: np.ndarray            # (N,) -log10(p) abundance shift score
+    da_fdr: np.ndarray              # (N,) posterior-expected cell-level Grenander local FDR (gated by leaf BH)
+    da_score: np.ndarray            # (N,) continuous -log10 tail abundance shift score
     da_sig: np.ndarray              # (N,) bool significant DA calls (da_fdr <= alpha)
     birth_index: np.ndarray         # (N,) de novo state birth index in [0, 1]
     normal_disp: np.ndarray         # (N,) normal-bundle displacement magnitude
@@ -192,13 +192,13 @@ def fit_arrays(
     # 4. Project leaf DA quantities to single cells
     inv_ln2 = 1.0 / np.log(2.0)
     leaf_lfc2 = da_res["leaf_beta_eb"] * inv_ln2
-    leaf_score = -np.log10(np.clip(da_res["leaf_pval"], 1e-16, 1.0))
+    leaf_score = da_res["obs_max_abs"] / np.log(10.0)
 
-    proj_mat = np.column_stack([leaf_lfc2, leaf_score])
+    proj_mat = np.column_stack([leaf_lfc2, leaf_score, da_res["leaf_lfdr"]])
     cell_proj = project_leaf_values_streaming(Z_work, qm, proj_mat, device=device)
     da_lfc = cell_proj[:, 0]
     da_score = cell_proj[:, 1]
-    da_fdr = np.clip(da_res["leaf_fdr"][qm.cell_leaf_hard], 0.0, 1.0)
+    da_fdr = np.clip(np.maximum(cell_proj[:, 2], da_res["leaf_fdr"][qm.cell_leaf_hard]), 0.0, 1.0)
     da_sig = da_fdr <= alpha
 
     # 5. Optional streamed sparse intrinsic transcriptional state-shift testing

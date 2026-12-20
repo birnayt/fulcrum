@@ -174,6 +174,8 @@ def build_design_matrix(
             raise ValueError(f"Design formula {design!r} contains only an intercept and no non-intercept predictors.")
         first_term, first_sl = non_int[0]
         first_cols = list(range(first_sl.start, first_sl.stop))
+        if len(first_cols) == 0:
+            raise ValueError(f"Default contrast term {first_term!r} produced 0 design columns (constant factor with only one level).")
         if len(first_cols) > 1:
             raise ValueError(
                 f"Default contrast term {first_term!r} is a multi-level factor with {len(first_cols)} design columns "
@@ -190,6 +192,8 @@ def build_design_matrix(
         elif contrast in dinfo.term_name_slices:
             sl = dinfo.term_name_slices[contrast]
             target_cols = list(range(sl.start, sl.stop))
+            if len(target_cols) == 0:
+                raise ValueError(f"Contrast term {contrast!r} produced 0 design columns (constant factor with only one level).")
             contrast_label = contrast if len(target_cols) > 1 else col_names[target_cols[0]]
         else:
             matches = []

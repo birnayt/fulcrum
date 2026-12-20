@@ -1566,3 +1566,317 @@ def test_omnibus_stage2_multivariate_cauchy_and_nan_pool_filter():
     c_q = _multivariate_cauchy_mode_batch(beta_v, Info, phi, w)
     assert np.allclose(c_q[:, 0], 1.2, atol=0.1)
     assert np.allclose(c_q[:, 1], -0.8, atol=0.1)
+
+
+def test_grenander_lfdr_and_continuous_score_ranking():
+    """Verify Grenander lfdr >= BH q-values and tie-free continuous da_score exceeds raw permutation p-value ceiling."""
+    from fulcrum.calibration import grenander_lfdr, weighted_bh_qvals
+
+    rg = np.random.default_rng(9001)
+    for pv in [
+        rg.uniform(0.0, 1.0, 40),
+        np.concatenate([np.full(5, 1e-4), rg.uniform(0.1, 1.0, 35)]),
+        np.full(20, 0.5),
+        np.array([0.001, 0.001, 0.02, 0.5, 0.9]),
+    ]:
+        q = weighted_bh_qvals(pv)
+        lf = grenander_lfdr(pv)
+        assert np.all(lf + 1e-12 >= q)
+        assert np.all((lf >= 0.0) & (lf <= 1.0))
+
+    adata = _make_toy_cohort(seed=7, n_donors=16, expand_ct0=5.0)
+    r = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", seed=0, device="cpu")
+    perm_ceil = np.log10(1.0 + 250.0 * r.n_leaves)
+    assert float(np.max(r.da_score)) > perm_ceil + 0.5
+
+
+def test_leaf_local_3v3_rotation_routing_and_bell_mccaffrey_df():
+    """Verify leaf-local b_unsigned<32 routing unlocks 3v3 & 5-pair state power, guards singleton-arm 5v1 nulls, and matches Bell-McCaffrey trace."""
+    from fulcrum.calibration import _bell_mccaffrey_df_wls_1dof
+    from fulcrum.intrinsic import _satterthwaite_df_unblocked
+
+    rg = np.random.default_rng(9020)
+    D, P0 = 14, 3
+    X0 = np.column_stack([np.ones(D), rg.normal(0, 1, (D, P0 - 1))])
+    W0 = rg.uniform(0.5, 2.5, (D, 1))
+    XtWX0_inv = np.linalg.inv((X0.T * W0[:, 0]) @ X0)[None, :, :]
+    x = rg.normal(0, 1, D)
+    gam = XtWX0_inv[0] @ (X0.T @ (W0[:, 0] * x))
+    x_orth = (x - X0 @ gam)[None, :, None]
+    info = np.sum(W0[None, :, :] * x_orth * x_orth, axis=1)
+    h0_raw = np.sum((X0 @ XtWX0_inv[0]) * X0, axis=1, keepdims=True) * W0
+    w_hc = (W0[None, :, :] * x_orth * x_orth) / info[:, None, :]
+    inv_1mh = 1.0 / (1.0 - np.clip(h0_raw[None, :, :] + w_hc, 0.0, 0.90))
+    df_fast = _bell_mccaffrey_df_wls_1dof(W0, x_orth, X0, XtWX0_inv, info, h0_raw, w_hc, inv_1mh, float(D - P0 - 1))[0, 0]
+
+    sw = np.sqrt(W0[:, 0])
+    Q0, _ = np.linalg.qr(X0 * sw[:, None])
+    u = x_orth[0, :, 0] * sw; u /= np.linalg.norm(u)
+    M_proj = np.eye(D) - Q0 @ Q0.T - np.outer(u, u)
+    d_w = (w_hc[0, :, 0] * inv_1mh[0, :, 0])
+    G_bm = (np.sqrt(d_w)[:, None] * M_proj) * np.sqrt(d_w)[None, :]
+    df_ref = float(np.clip((np.trace(G_bm) ** 2) / np.sum(G_bm * G_bm), 1.0, float(D - P0 - 1)))
+    assert abs(df_fast - df_ref) < 1e-11
+
+    h0_v = np.sum(Q0 * Q0, axis=1)
+    d_b_v = ((u * u) / (1.0 - h0_v - u * u))[None, :]
+    om_ones = np.ones(D, dtype=np.float64)
+    df_intr = _satterthwaite_df_unblocked(Q0, h0_v, u[None, :, None], d_b_v, om_ones, float(D - P0 - 1))[0]
+    A_mat = M_proj @ np.diag(d_b_v[0]) @ M_proj
+    df_intr_ref = float(np.clip((np.trace(A_mat) ** 2) / np.trace(A_mat @ A_mat), 1.0, float(D - P0 - 1)))
+    assert abs(df_intr - df_intr_ref) < 1e-11
+
+    # 1. Single-stratum 3v3 state shift inside 4 strata recovers >= 0.85 TPR
+    n_strata, n_cl, K, G = 4, 5, 12, 60
+    cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 9.0
+    gbase = rg.normal(0, 0.3, (n_cl, G)); sh = np.zeros(G); sh[:15] = 1.8
+    Zl, Xl, dl, cl_l, sl, is_ct0 = [], [], [], [], [], []
+    for st in range(n_strata):
+        for cond in (0, 1):
+            for rep in range(3):
+                nd = 250
+                p = np.ones(n_cl)
+                if st != 0:
+                    p[0] = 0.0
+                p /= p.sum()
+                ass = rg.choice(n_cl, size=nd, p=p)
+                Zl.append((cents[ass] + rg.normal(0, 1, (nd, K))).astype(np.float32))
+                x_e = gbase[ass] + rg.normal(0, 0.2, (1, G)) + rg.normal(0, 0.4, (nd, G))
+                if cond == 1:
+                    x_e[ass == 0] += sh[None, :]
+                Xl.append(x_e.astype(np.float32))
+                dl.append(np.full(nd, f"S{st}_{cond}_{rep}"))
+                cl_l.append(np.full(nd, "case" if cond else "ctrl"))
+                sl.append(np.full(nd, f"S{st}"))
+                is_ct0.append(ass == 0)
+    a3 = ad.AnnData(
+        X=np.vstack(Xl),
+        obs=pd.DataFrame({
+            "sample": np.concatenate(dl),
+            "condition": pd.Categorical(np.concatenate(cl_l), categories=["ctrl", "case"]),
+            "stratum": pd.Categorical(np.concatenate(sl)),
+        }),
+    )
+    a3.obsm["X_pca"] = np.vstack(Zl)
+    m0 = np.concatenate(is_ct0)
+    r3 = fl.fit(a3, design="~ condition + stratum", sample_key="sample", contrast="condition", align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert float(r3.state_sig[m0].mean()) >= 0.85
+    assert float(r3.state_sig[~m0].mean()) <= 0.05
+
+    # 2. 5-pair localized lineage inside 8 pairs (b_signed=32, b_unsigned=16 < 32): no dead band
+    rg5 = np.random.default_rng(9025)
+    c5 = rg5.normal(0, 1, (4, 10)); c5 = c5 / np.linalg.norm(c5, axis=1, keepdims=True) * 9.0
+    gb5 = rg5.normal(0, 0.3, (4, 40)); sh5 = np.zeros(40); sh5[:15] = 1.8
+    Z5, X5, d5, cl5, p5, i5 = [], [], [], [], [], []
+    for pi in range(8):
+        for cond in (0, 1):
+            nd = 200; pr = np.ones(4)
+            if pi >= 5:
+                pr[0] = 0.0
+            pr /= pr.sum()
+            ass = rg5.choice(4, nd, p=pr)
+            Z5.append((c5[ass] + rg5.normal(0, 1.0, (nd, 10))).astype(np.float32))
+            xe = gb5[ass] + rg5.normal(0, 0.25, (1, 40)) + rg5.normal(0, 0.35, (nd, 40))
+            if cond == 1:
+                xe[ass == 0] += sh5[None, :]
+            X5.append(xe.astype(np.float32))
+            d5.append(np.full(nd, f"P{pi}_{cond}")); cl5.append(np.full(nd, "stim" if cond else "ctrl")); p5.append(np.full(nd, f"P{pi}")); i5.append(ass == 0)
+    a5 = ad.AnnData(X=np.vstack(X5), obs=pd.DataFrame({"sample": np.concatenate(d5), "cond": pd.Categorical(np.concatenate(cl5), categories=["ctrl", "stim"]), "pair": pd.Categorical(np.concatenate(p5))}))
+    a5.obsm["X_pca"] = np.vstack(Z5)
+    r5 = fl.fit(a5, design="~ cond + pair", sample_key="sample", contrast="cond", align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert float(r5.state_sig[np.concatenate(i5)].mean()) >= 0.85
+
+    # 3. Singleton-arm localized 5v1 4x unequal-variance state null must NOT blow up under rotation
+    hits_5v1 = 0
+    for s in range(10):
+        rgs = np.random.default_rng(9028 + s)
+        cs = rgs.normal(0, 1, (4, 10)); cs = cs / np.linalg.norm(cs, axis=1, keepdims=True) * 9.0
+        gbs = rgs.normal(0, 0.3, (4, 40))
+        Zs, Xs, ds, cls, ss = [], [], [], [], []
+        for st, (nc, nt) in enumerate([(5, 1), (4, 4)]):
+            for cond, n_arm in ((0, nc), (1, nt)):
+                sd = 1.2 if (st == 0 and cond == 1) else 0.3
+                for rep in range(n_arm):
+                    nd = 200; pr = np.ones(4)
+                    if st == 1:
+                        pr[0] = 0.0
+                    pr /= pr.sum()
+                    ass = rgs.choice(4, nd, p=pr)
+                    Zs.append((cs[ass] + rgs.normal(0, 1.0, (nd, 10))).astype(np.float32))
+                    Xs.append((gbs[ass] + rgs.normal(0, sd, (1, 40)) + rgs.normal(0, 0.3, (nd, 40))).astype(np.float32))
+                    ds.append(np.full(nd, f"S{st}_{cond}_{rep}")); cls.append(np.full(nd, "case" if cond else "ctrl")); ss.append(np.full(nd, f"S{st}"))
+        as1 = ad.AnnData(X=np.vstack(Xs), obs=pd.DataFrame({"sample": np.concatenate(ds), "cond": pd.Categorical(np.concatenate(cls), categories=["ctrl", "case"]), "stratum": pd.Categorical(np.concatenate(ss))}))
+        as1.obsm["X_pca"] = np.vstack(Zs)
+        rs1 = fl.fit(as1, design="~ cond + stratum", sample_key="sample", contrast="cond", align="none", test_intrinsic=True, seed=s, device="cpu")
+        hits_5v1 += int(rs1.state_sig.any())
+    assert hits_5v1 <= 2, f"Singleton-arm 5v1 4x heteroscedastic state null inflated: {hits_5v1}/10"
+
+    # 4. Blocked singleton-arm localized 5v1 4x unequal-variance state null (block_key) must NOT blow up
+    hits_blk_5v1 = 0
+    for s in range(8):
+        rgb = np.random.default_rng(9200 + s)
+        cb = rgb.normal(0, 1, (4, 10)); cb = cb / np.linalg.norm(cb, axis=1, keepdims=True) * 9.0
+        gbb = rgb.normal(0, 0.3, (4, 40))
+        Zb, Xb, db, clb, sb, patb = [], [], [], [], [], []
+        for st, (nc, nt) in enumerate([(5, 1), (4, 4)]):
+            for cond, n_arm in ((0, nc), (1, nt)):
+                sd = 1.2 if (st == 0 and cond == 1) else 0.3
+                for rep in range(n_arm):
+                    peff = rgb.normal(0, sd, (1, 40))
+                    pid = f"P{st}_{cond}_{rep}"
+                    for bi in range(2):
+                        nd = 120; pr = np.ones(4)
+                        if st == 1:
+                            pr[0] = 0.0
+                        pr /= pr.sum()
+                        ass = rgb.choice(4, nd, p=pr)
+                        Zb.append((cb[ass] + rgb.normal(0, 1.0, (nd, 10))).astype(np.float32))
+                        Xb.append((gbb[ass] + peff + rgb.normal(0, 0.3, (nd, 40))).astype(np.float32))
+                        db.append(np.full(nd, f"{pid}_B{bi}")); clb.append(np.full(nd, "case" if cond else "ctrl")); sb.append(np.full(nd, f"S{st}")); patb.append(np.full(nd, pid))
+        ab1 = ad.AnnData(X=np.vstack(Xb), obs=pd.DataFrame({"sample": np.concatenate(db), "cond": pd.Categorical(np.concatenate(clb), categories=["ctrl", "case"]), "stratum": pd.Categorical(np.concatenate(sb)), "patient": np.concatenate(patb)}))
+        ab1.obsm["X_pca"] = np.vstack(Zb)
+        rb1 = fl.fit(ab1, design="~ cond + stratum", sample_key="sample", block_key="patient", contrast="cond", align="none", test_intrinsic=True, seed=s, device="cpu")
+        hits_blk_5v1 += int(rb1.state_sig.any())
+    assert hits_blk_5v1 <= 2, f"Blocked singleton-arm 5v1 4x heteroscedastic state null inflated: {hits_blk_5v1}/8"
+
+    # 5. 5 complete pairs + 1 unpaired sample (missing mate) recovers state shift at alpha=0.05 and alpha=0.01
+    rgu = np.random.default_rng(9250)
+    cu = rgu.normal(0, 1, (4, 10)); cu = cu / np.linalg.norm(cu, axis=1, keepdims=True) * 9.0
+    gbu = rgu.normal(0, 0.3, (4, 40)); shu = np.zeros(40); shu[:15] = 1.8
+    Zu, Xu, du, clu, pu, iu = [], [], [], [], [], []
+    for pi in range(8):
+        for cond in (0, 1):
+            nd = 200; pr = np.ones(4)
+            if (pi > 5) or (pi == 5 and cond == 1):
+                pr[0] = 0.0
+            pr /= pr.sum()
+            ass = rgu.choice(4, nd, p=pr)
+            Zu.append((cu[ass] + rgu.normal(0, 1.0, (nd, 10))).astype(np.float32))
+            xe = gbu[ass] + rgu.normal(0, 0.25, (1, 40)) + rgu.normal(0, 0.35, (nd, 40))
+            if cond == 1:
+                xe[ass == 0] += shu[None, :]
+            Xu.append(xe.astype(np.float32))
+            du.append(np.full(nd, f"P{pi}_{cond}")); clu.append(np.full(nd, "stim" if cond else "ctrl")); pu.append(np.full(nd, f"P{pi}")); iu.append(ass == 0)
+    au = ad.AnnData(X=np.vstack(Xu), obs=pd.DataFrame({"sample": np.concatenate(du), "cond": pd.Categorical(np.concatenate(clu), categories=["ctrl", "stim"]), "pair": pd.Categorical(np.concatenate(pu))}))
+    au.obsm["X_pca"] = np.vstack(Zu)
+    ru = fl.fit(au, design="~ cond + pair", sample_key="sample", contrast="cond", align="none", test_intrinsic=True, alpha=0.01, seed=0, device="cpu")
+    assert float(ru.state_sig[np.concatenate(iu)].mean()) >= 0.85
+
+
+def test_depth_preserving_poisson_and_rising_depth_nulls():
+    """Verify calibration under depth-preserving Poisson redraws and 4x rising depth with log_depth covariate."""
+    rg = np.random.default_rng(9030)
+    D, n_cl, K, G = 16, 6, 12, 60
+    cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    g_prob = rg.dirichlet(np.ones(G) * 2.0)
+
+    # 1. Depth-preserving Poisson null (counts redrawn as Poisson(cell_total * gene_share))
+    da_dp = st_dp = gn_dp = 0
+    for s in range(5):
+        rg_s = np.random.default_rng(9040 + s)
+        Zl, Xl, dl, cl = [], [], [], []
+        for d in range(D):
+            cond = 1 if d >= 8 else 0
+            nd = int(rg_s.integers(250, 450))
+            p = np.exp(rg_s.normal(0, 0.2, n_cl)); p /= p.sum()
+            ass = rg_s.choice(n_cl, nd, p=p)
+            Zl.append((cents[ass] + rg_s.normal(0, 1.0, (nd, K))).astype(np.float32))
+            cell_tot = rg_s.lognormal(mean=5.5, sigma=0.4, size=(nd, 1))
+            cnts = rg_s.poisson(cell_tot * g_prob[None, :]).astype(np.float32)
+            lib = np.maximum(cnts.sum(axis=1, keepdims=True), 1.0)
+            Xl.append(np.log1p(cnts / lib * 1e4))
+            dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "case" if cond else "ctrl"))
+        a_dp = ad.AnnData(X=np.vstack(Xl), obs=pd.DataFrame({"donor": np.concatenate(dl), "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"])}))
+        a_dp.obsm["X_pca"] = np.vstack(Zl)
+        r = fl.fit(a_dp, design="~ cond", sample_key="donor", contrast="cond", use_rep="X_pca", test_intrinsic=True, seed=s, device="cpu")
+        da_dp += int(r.da_sig.any()); st_dp += int(r.state_sig.any()); gn_dp += int((r.intrinsic.gene_fdr <= 0.05).any())
+    assert da_dp <= 1 and st_dp <= 1 and gn_dp <= 1
+
+    # 2. 4x rising depth between groups adjusted with sample-level log_depth covariate (10 seeds)
+    da_rd = st_rd = gn_rd = 0
+    for s in range(10):
+        rg_s = np.random.default_rng(9150 + s)
+        Zl, Xl, dl, cl, depth_l = [], [], [], [], []
+        for d in range(D):
+            cond = 1 if d >= 8 else 0
+            nd = 600 if cond else 150
+            umi = (400.0 if cond else 100.0) * (1.0 + 0.08 * d)
+            p = np.exp(rg_s.normal(0, 0.2, n_cl)); p /= p.sum()
+            ass = rg_s.choice(n_cl, nd, p=p)
+            Zl.append((cents[ass] + rg_s.normal(0, 1.0, (nd, K))).astype(np.float32))
+            cnts = rg_s.poisson(umi * g_prob[None, :], size=(nd, G)).astype(np.float32)
+            lib = np.maximum(cnts.sum(axis=1, keepdims=True), 1.0)
+            Xl.append(np.log1p(cnts / lib * 1e4))
+            dl.append(np.full(nd, f"D{d:02d}")); cl.append(np.full(nd, "high" if cond else "low"))
+            depth_l.append(np.full(nd, float(np.log(np.mean(lib)))))
+        obs = pd.DataFrame({"donor": np.concatenate(dl), "group": pd.Categorical(np.concatenate(cl), categories=["low", "high"]), "log_depth": np.concatenate(depth_l)})
+        a_rd = ad.AnnData(X=np.vstack(Xl), obs=obs)
+        a_rd.obsm["X_pca"] = np.vstack(Zl)
+        r = fl.fit(a_rd, design="~ group + log_depth", sample_key="donor", contrast="group", use_rep="X_pca", test_intrinsic=True, seed=s, device="cpu")
+        da_rd += int(r.da_sig.any()); st_rd += int(r.state_sig.any()); gn_rd += int((r.intrinsic.gene_fdr <= 0.05).any())
+    assert da_rd <= 1 and st_rd <= 1 and gn_rd <= 1
+
+
+def test_row_and_column_shuffle_invariance():
+    """Verify exact cell-row & expression-column shuffle invariance and float32 embedding-column invariance."""
+    adata = _make_toy_cohort(seed=33, n_donors=12, expand_ct0=3.0)
+    r0 = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+
+    rg = np.random.default_rng(9060)
+    p_r = rg.permutation(adata.n_obs); inv_r = np.argsort(p_r)
+    p_x = rg.permutation(adata.n_vars); inv_x = np.argsort(p_x)
+    p_z = rg.permutation(adata.obsm["X_pca"].shape[1])
+
+    # Exact row + expression-column shuffle
+    r_rx = fl.fit(adata[p_r, p_x].copy(), design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+    assert np.allclose(r_rx.da_lfc[inv_r], r0.da_lfc, atol=1e-12)
+    assert np.allclose(r_rx.da_fdr[inv_r], r0.da_fdr, atol=1e-12)
+    assert np.allclose(r_rx.intrinsic.gene_fdr[inv_x], r0.intrinsic.gene_fdr, atol=1e-12)
+    assert int((r_rx.da_sig[inv_r] != r0.da_sig).sum()) == 0
+    assert int((r_rx.state_sig[inv_r] != r0.state_sig).sum()) == 0
+
+    # Embedding-column shuffle (float32 dot-product rounding)
+    a_z = adata.copy()
+    a_z.obsm["X_pca"] = a_z.obsm["X_pca"][:, p_z].copy()
+    r_z = fl.fit(a_z, design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+    assert np.allclose(r_z.da_lfc, r0.da_lfc, atol=1e-5)
+    assert np.allclose(r_z.da_fdr, r0.da_fdr, atol=1e-5)
+    assert int((r_z.da_sig != r0.da_sig).sum()) == 0
+    assert int((r_z.state_sig != r0.state_sig).sum()) == 0
+
+
+def test_constant_factor_contrast_raises_value_error():
+    """Verify a constant single-level contrast factor raises ValueError for both explicit and default contrast."""
+    adata = _make_toy_cohort(seed=44, n_donors=8, expand_ct0=1.0)
+    adata.obs["const_grp"] = pd.Categorical(["only_one"] * adata.n_obs)
+    with pytest.raises(ValueError, match="0 design columns"):
+        fl.fit(adata, design="~ const_grp + batch", sample_key="donor", contrast="const_grp", device="cpu")
+    with pytest.raises(ValueError, match="0 design columns"):
+        fl.fit(adata, design="~ const_grp + batch", sample_key="donor", contrast=None, device="cpu")
+
+
+def test_multiseed_stability_and_swapped_role_order_null():
+    """Verify multi-seed call stability (different RNG seeds) and swapped case/control role-order symmetry on nulls."""
+    adata = _make_toy_cohort(seed=55, n_donors=14, expand_ct0=4.0)
+    # Inject a true intrinsic expression shift on CT1 so state_sig is non-vacuous under seed comparison
+    X_mod = adata.X.toarray() if hasattr(adata.X, 'toarray') else adata.X.copy()
+    mask_ct1_case = (adata.obs["cell_type"] == "CT1").values & (adata.obs["condition"] == "case").values
+    X_mod[mask_ct1_case, :15] += 1.8
+    adata.X = X_mod
+    r_s0 = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+    r_s1 = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=17, device="cpu")
+    assert r_s0.da_sig.mean() > 0.05 and r_s0.state_sig.mean() > 0.05
+    # Different permutation RNG seeds must agree closely on LFC and call masks (Monte Carlo tolerance)
+    assert float(np.max(np.abs(r_s0.da_lfc - r_s1.da_lfc))) < 1e-10
+    assert float(np.mean(r_s0.da_sig == r_s1.da_sig)) >= 0.99
+    assert float(np.mean(r_s0.state_sig == r_s1.state_sig)) >= 0.99
+
+    # Swapped role order on a null cohort (ctrl vs case AND case vs ctrl both tested -> exact symmetry!)
+    a_null = _make_toy_cohort(seed=66, n_donors=16, expand_ct0=1.0)
+    r_fwd = fl.fit(a_null, design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+    a_rev = a_null.copy()
+    a_rev.obs["condition"] = pd.Categorical(a_rev.obs["condition"].astype(str), categories=["case", "ctrl"])
+    r_rev = fl.fit(a_rev, design="~ condition + batch", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+    assert np.allclose(r_rev.da_lfc, -r_fwd.da_lfc, atol=1e-6)
+    assert int(r_fwd.da_sig.sum()) == int(r_rev.da_sig.sum())
+    assert int(r_fwd.state_sig.sum()) == int(r_rev.state_sig.sum())

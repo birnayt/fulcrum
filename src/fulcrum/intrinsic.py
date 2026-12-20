@@ -41,6 +41,58 @@ def _block_contrast_leverage_ortho(
     return act, W_a, h_a
 
 
+def _satterthwaite_df_unblocked(
+    Q0: np.ndarray,
+    h0_d: np.ndarray,
+    U_b: np.ndarray,
+    d_b: np.ndarray,
+    om_n: np.ndarray,
+    df_m: float,
+) -> np.ndarray:
+    """
+    Exact Bell-McCaffrey / Satterthwaite df = tr(A)^2 / tr(A^2) for A = M D M Omega,
+    where M = I - Q0 Q0^T - U U^T, D = diag(d), Omega = diag(om_n) is strictly contrast-blind.
+    Reduces identically to homoscedastic Bell-McCaffrey (2002) when om_n = 1 and to Welch's
+    Satterthwaite df under two-sample heteroscedasticity, evaluated in O(B * n * (r0 + q)^2).
+    """
+    B_n, n_p, n_q = U_b.shape
+    r0 = Q0.shape[1]
+    r = r0 + n_q
+    out = np.empty(B_n, dtype=np.float64)
+    b_step = max(1, int(4_000_000 // max(n_p * max(r * r, n_p), 1)))
+    for b0 in range(0, B_n, b_step):
+        b1 = min(b0 + b_step, B_n)
+        nb = b1 - b0
+        u_s = U_b[b0:b1]
+        d_s = d_b[b0:b1]
+        Q_s = np.empty((nb, n_p, r), dtype=np.float64)
+        if r0 > 0:
+            Q_s[:, :, :r0] = Q0[None, :, :]
+        Q_s[:, :, r0:] = u_s
+        h_s = h0_d[None, :] + np.sum(u_s * u_s, axis=2)
+        dw = d_s * om_n[None, :]
+        Qt = np.swapaxes(Q_s, 1, 2)
+        Ed = np.matmul(Qt, d_s[:, :, None] * Q_s)
+        Ew = np.matmul(Qt, om_n[None, :, None] * Q_s)
+        F_m = np.matmul(Qt, dw[:, :, None] * Q_s)
+        Ed2w = np.matmul(Qt, (d_s * dw)[:, :, None] * Q_s)
+        Edw2 = np.matmul(Qt, (om_n[None, :] * dw)[:, :, None] * Q_s)
+        EdEw = np.matmul(Ed, Ew)
+        t1 = np.sum(dw * (1.0 - 2.0 * h_s), axis=1) + np.sum(Ed * Ew, axis=(1, 2))
+        t2 = (
+            np.sum(dw * dw * (1.0 - 4.0 * h_s), axis=1)
+            + 2.0 * (
+                np.sum(Ed2w * Ew, axis=(1, 2))
+                + np.sum(Ed * Edw2, axis=(1, 2))
+                + np.sum(F_m * F_m, axis=(1, 2))
+            )
+            - 4.0 * np.sum(F_m * EdEw, axis=(1, 2))
+            + np.sum(EdEw * np.swapaxes(EdEw, 1, 2), axis=(1, 2))
+        )
+        out[b0:b1] = np.clip((t1 * t1) / np.maximum(t2, 1e-30), 1.0, df_m)
+    return out
+
+
 @dataclass
 class IntrinsicShiftResult:
     """Result of intrinsic transcriptional state-shift testing conditioned on the manifold."""
@@ -349,6 +401,8 @@ def test_intrinsic_state_shift(
         h0_d = np.sum(Q0 * Q0, axis=1)
         ss_tot = max(float(np.trace(G_sub)), 1e-12)
 
+        # Exact homoscedastic Bell-McCaffrey (2002) Satterthwaite df (om_n = 1)
+        om_n = np.ones(n_pres, dtype=np.float64)
         if has_blocks:
             _, b_loc = np.unique(blk_inv_all[pres_donors], return_inverse=True)
             n_bl = int(b_loc.max()) + 1
@@ -376,77 +430,157 @@ def test_intrinsic_state_shift(
             h_f = h0_d + h_p
             if G_loc is not None:
                 # Cluster-summed HC2 with contrast-space Rayleigh-quotient block leverage (capped at 0.90)
+                # and exact Pustejovsky-Tipton (2018) / Bell-McCaffrey (2002) Satterthwaite df_BM = tr(G)^2 / tr(G^2).
                 UG = U_mat.T @ G_sub
                 UtGU = UG @ U_mat
                 E_sub = G_sub - U_mat @ UG - GU @ U_mat.T + (U_mat @ UtGU) @ U_mat.T
                 v_sum = 0.0
+                inv_sq_caps = np.zeros((G_loc.shape[0], q), dtype=np.float64)
+                has_any_blk = False
+                max_h_blk = 0.0
                 for j_q in range(q):
-                    _, W_a, h_a = _block_contrast_leverage_ortho(G_loc, Q0, U_mat, j_col=j_q)
+                    act_j, W_a, h_a = _block_contrast_leverage_ortho(G_loc, Q0, U_mat, j_col=j_q)
                     if len(h_a) == 0:
                         continue
+                    has_any_blk = True
+                    max_h_blk = max(max_h_blk, float(np.max(h_a)))
                     h_cap = np.minimum(h_a, 0.90)
+                    inv_1mh = 1.0 / (1.0 - h_cap)
+                    inv_sq_caps[act_j, j_q] = np.sqrt(inv_1mh)
                     diag_w = np.sum((W_a @ E_sub) * W_a, axis=1)
-                    v_sum += float(np.sum(np.maximum(diag_w, 0.0) / (1.0 - h_cap)))
+                    v_sum += float(np.sum(np.maximum(diag_w, 0.0) * inv_1mh))
                 if v_sum > 0.0:
                     v_eff = max(v_sum, 1e-12 * ss_tot)
                 else:
                     v_eff = max((ss_tot - ss_c) * float(q) / df_m, 1e-12 * ss_tot)
+                if has_any_blk:
+                    Q_full = np.hstack([Q0, U_mat]) if r0 > 0 else U_mat
+                    L_all = U_mat * inv_sq_caps[b_loc]  # (n_pres, q)
+                    if q == 1:
+                        ell_v = L_all[:, 0]
+                        QL_b = G_loc @ (Q_full * ell_v[:, None])  # (n_bl, r0+1)
+                        s_g = G_loc @ (ell_v * ell_v)
+                        q_g = np.sum(QL_b * QL_b, axis=1)
+                        tr_bm = float(np.sum(np.maximum(s_g - q_g, 0.0)))
+                        FQ = QL_b.T @ QL_b
+                        tr2_bm = float(np.sum(s_g * (s_g - 2.0 * q_g)) + np.sum(FQ * FQ))
+                    else:
+                        tr_l2 = 0.0
+                        tr_s2 = 0.0
+                        tr_sq = 0.0
+                        FQ = np.zeros((r0 + q, r0 + q), dtype=np.float64)
+                        for g_i in range(G_loc.shape[0]):
+                            if not np.any(inv_sq_caps[g_i] > 0.0):
+                                continue
+                            idx_g = b_loc == g_i
+                            Lg = L_all[idx_g]
+                            Sg = Lg.T @ Lg
+                            QLg = Q_full[idx_g].T @ Lg
+                            tr_l2 += float(np.trace(Sg))
+                            tr_s2 += float(np.sum(Sg * Sg))
+                            tr_sq += float(np.sum(Sg * (QLg.T @ QLg)))
+                            FQ += QLg @ QLg.T
+                        tr_bm = max(tr_l2 - float(np.trace(FQ)), 0.0)
+                        tr2_bm = tr_s2 - 2.0 * tr_sq + float(np.sum(FQ * FQ))
+                    df_den_l = float(np.clip((tr_bm * tr_bm) / max(tr2_bm, 1e-30), 1.0, df_m))
+                    hc2_ok_l = max_h_blk < (1.0 - 1e-4)
+                else:
+                    df_den_l = 1.0
+                    hc2_ok_l = False
             else:
-                if float(np.max(h_f)) < 1.0 - 1e-4:
+                act_u = h_p > 1e-12
+                good_h = bool(np.any(act_u)) and (float(np.max(h_f[act_u])) < 1.0 - 1e-4)
+                if good_h:
                     # Exact e_d^2 = ||R_tilde_d - U_d (U^T R_tilde)||^2
                     UtGU = U_mat.T @ GU  # (q, q)
                     e2_d = np.maximum(
                         diag_G - 2.0 * np.sum(U_mat * GU, axis=1) + np.sum((U_mat @ UtGU) * U_mat, axis=1),
                         0.0,
                     )
-                    v_eff = max(float(np.sum(h_p * e2_d / (1.0 - h_f))), 1e-12 * ss_tot)
+                    d_w = np.where(act_u, h_p / np.maximum(1.0 - h_f, 1e-4), 0.0)
+                    v_eff = max(float(np.sum(d_w * e2_d)), 1e-12 * ss_tot)
+                    df_den_l = float(_satterthwaite_df_unblocked(Q0, h0_d, U_mat[None, :, :], d_w[None, :], om_n, df_m)[0])
+                    hc2_ok_l = True
                 else:
                     v_eff = max((ss_tot - ss_c) * float(q) / df_m, 1e-12 * ss_tot)
-            if G_loc is not None:
-                w_g = G_loc @ (h_p / float(q))
-                df_cap_l = max(float(G_loc.shape[0] - q - 1), 1.0)
-                df_den_l = float(np.clip((np.sum(w_g) ** 2) / max(float(np.sum(w_g * w_g)), 1e-12) - float(q), 1.0, df_cap_l))
-            else:
-                w_h = h_p / float(q)
-                df_den_l = float(np.clip((np.sum(w_h) ** 2) / max(float(np.sum(w_h * w_h)), 1e-12) - float(q), 1.0, df_m))
-            return ss_c / v_eff, ss_c, df_den_l
+                    df_den_l = 1.0
+                    hc2_ok_l = False
+            return ss_c / v_eff, ss_c, df_den_l, hc2_ok_l
 
-        F_m, ss_cond, df_den_obs = _hc2_stat_from_U(U_xp)
+        F_m, ss_cond, df_den_obs, hc2_ok_obs = _hc2_stat_from_U(U_xp)
         d1_m = float(q) * p_eff_m
         leaf_obs_F[m] = F_m
         leaf_obs_T[m] = float(-f_dist.logsf(max(F_m, 0.0), d1_m, df_den_obs * p_eff_m))
         leaf_shift_mag[m] = math.sqrt(ss_cond / max(float(G), 1.0))
         active_leaves.append(m)
 
+        # Leaf-local permutation support routing: HC2-identifiable leaves (hc2_ok_obs) with
+        # fewer than 32 exact local stratified permutations route to donor-coupled orthogonal
+        # rotation on the identical Srivastava F-tail scale. Leaves where HC2 is unidentifiable
+        # (singleton contrast arm/block) remain on exact permutations.
+        if use_perm:
+            b_leaf = count_exact_permutations(
+                x_target_for_perm[pres_donors],
+                batch_strata[pres_donors] if batch_strata is not None else None,
+                target_is_categorical,
+                sample_blocks=blk_inv_all[pres_donors] if has_blocks else None,
+            )
+            use_perm_m = (not hc2_ok_obs) or (b_leaf >= 32)
+        else:
+            use_perm_m = False
+        if (not use_perm_m) and (rot_mat is None) and (rot_blk_units is None):
+            if has_blocks:
+                rot_blk_units = rng.standard_normal((B_eff, n_blks_all, q))
+                rot_samp_raw = rng.standard_normal((B_eff, D, q))
+            else:
+                rot_mat = rng.standard_normal((B_eff, D, q))
+
         # Evaluate all B_eff null draws INSIDE the leaf loop (zero stored M x D x D Grams!)
         if q == 1 and not has_blocks:
             # Fast vectorized path for standard 1-DoF unblocked leaves!
-            if use_perm:
+            if use_perm_m:
                 Z_b = perm_Xp[:, pres_donors, 0] * sw[None, :]
             else:
                 Z_b = rot_mat[:, pres_donors, 0]
             Z_o = Z_b - (Z_b @ Q0) @ Q0.T
             nrm = np.linalg.norm(Z_o, axis=1)
             valid_b = nrm > 1e-8
+            if use_perm_m and hc2_ok_obs and np.any(valid_b):
+                # Exclude global permutation draws whose local contrast coincides with +/- U_xp
+                # (exact local analogue of the global permutation generator's identity exclusion).
+                v_idx = np.flatnonzero(valid_b)
+                U_tmp = Z_o[v_idx] / nrm[v_idx, None]
+                coinc = np.abs(U_tmp @ U_xp[:, 0]) >= (1.0 - 1e-10)
+                valid_b[v_idx[coinc]] = False
             if np.any(valid_b):
                 U_b = Z_o[valid_b] / nrm[valid_b, None]
                 GU_b = U_b @ G_sub
                 ss_c_b = np.maximum(np.sum(U_b * GU_b, axis=1), 0.0)
                 u2 = U_b * U_b
                 h_f_b = h0_d[None, :] + u2
-                good_h = np.max(h_f_b, axis=1) < (1.0 - 1e-4)
+                act_b = u2 > 1e-12
+                good_h = np.max(np.where(act_b, h_f_b, 0.0), axis=1) < (1.0 - 1e-4)
                 e2_b = np.maximum(diag_G[None, :] - 2.0 * U_b * GU_b + u2 * ss_c_b[:, None], 0.0)
-                v_hc2_b = np.sum(u2 * e2_b / np.maximum(1.0 - h_f_b, 1e-4), axis=1)
+                d_b = np.where(act_b, u2 / np.maximum(1.0 - h_f_b, 1e-4), 0.0)
+                v_hc2_b = np.sum(d_b * e2_b, axis=1)
                 v_pool_b = np.maximum(ss_tot - ss_c_b, 1e-12 * ss_tot) / df_m
                 v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
                 F_b = ss_c_b / v_eff_b
-                df_den_b = np.clip((np.sum(u2, axis=1) ** 2) / np.maximum(np.sum(u2 * u2, axis=1), 1e-12) - 1.0, 1.0, df_m)
+                df_den_b = np.ones(len(U_b), dtype=np.float64)
+                if np.any(good_h):
+                    df_den_b[good_h] = _satterthwaite_df_unblocked(
+                        Q0, h0_d, U_b[good_h, :, None], d_b[good_h], om_n, df_m
+                    )
                 null_T[valid_b, m] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, df_den_b * p_eff_m)
         else:
             # General multi-DoF (q >= 2) or block-clustered HC2 null draws (identical _hc2_stat_from_U studentization)
-            if not use_perm and has_blocks and G_loc is not None:
+            target_const_in_blk_m = target_const_in_blk
+            if (not use_perm_m) and has_blocks and G_loc is not None:
                 blk_pres = blk_inv_all[pres_donors]
-                if not target_const_in_blk:
+                if not target_const_in_blk_m:
+                    tc_pres = t_codes_all[pres_donors]
+                    target_const_in_blk_m = all(len(np.unique(tc_pres[b_loc == g_i])) == 1 for g_i in range(n_bl))
+                if not target_const_in_blk_m:
                     # Expression-blind between-block vs within-block energy decomposition of U_xp
                     B_sw = G_loc * sw[None, :]  # (n_bl, n_pres)
                     b_n2 = np.maximum(np.sum(B_sw * B_sw, axis=1), 1e-30)
@@ -457,10 +591,10 @@ def test_intrinsic_state_shift(
                     scale_bet = math.sqrt(f_bet / max(float(np.sum(sw * sw)), 1e-12))
                     scale_wit = math.sqrt(f_wit / max(float(n_pres - G_loc.shape[0]), 1.0))
             for bi in range(B_eff):
-                if use_perm:
+                if use_perm_m:
                     Z_b = perm_Xp[bi, pres_donors, :] * sw[:, None]
                 elif has_blocks and G_loc is not None:
-                    if target_const_in_blk:
+                    if target_const_in_blk_m:
                         # Between-block contrast (including with within-block-varying nuisance covariates):
                         # pure block-level rotation weighted by sw, projected orthogonal to Q0 below.
                         Z_b = rot_blk_units[bi, blk_pres, :] * sw[:, None]
@@ -482,7 +616,11 @@ def test_intrinsic_state_shift(
                 Z_o = Z_b - Q0 @ (Q0.T @ Z_b)
                 Ub_i, sb_i, _ = np.linalg.svd(Z_o, full_matrices=False)
                 if len(sb_i) >= q and float(sb_i[-1]) > 1e-8:
-                    F_bi, _, df_den_bi = _hc2_stat_from_U(Ub_i[:, :q])
+                    Ub_q = Ub_i[:, :q]
+                    if use_perm_m and hc2_ok_obs:
+                        if float(np.sum((Ub_q.T @ U_xp) ** 2)) >= float(q) - 1e-8:
+                            continue
+                    F_bi, _, df_den_bi, _ = _hc2_stat_from_U(Ub_q)
                     null_T[bi, m] = float(-f_dist.logsf(max(F_bi, 0.0), d1_m, df_den_bi * p_eff_m))
 
         # Per-gene attribution (1-DoF signed LOO+HC3 with cluster-robust block SE when block_key is set + Smyth EB moderation)
