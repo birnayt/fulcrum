@@ -12,10 +12,17 @@ Fulcrum asks two questions of every region of a single-cell manifold: did these 
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
 
+
+## Known issues (0.8.0)
+
+- **Results depend on the random seed (regressed vs. 0.7.0):** Across 5 seeds (0, 1, 2, 7, 42) on the real Wilk clinical cohort (44,721 cells), v0.8.0 flips up to **5,492 of 44,721 cells (12.28%)** in differential-abundance calls between pairs of seeds (total DA calls span **6,131 to 11,613**, a 1.89× range; plus 854 state-shift flips) — a **5.4× regression** compared with v0.7.0 (**1,013 of 44,721 cells, 2.27%**, total DA calls **21,651 to 22,664**, a 1.05× range; 603 state-shift flips).
+- **DO NOT trust intrinsic state-shift calls between groups of different sequencing depth:** Even when using **identical unthinned `X_pca` coordinates** (zero embedding shift, and **0 of 15,170** false abundance calls on both 0.7.0 and 0.8.0), `test_intrinsic=True` falsely calls **12,769 of 15,170 cells (84.2%)** as state-shifted at **2-fold** thinning and **14,327 of 15,170 (94.4%)** at **5-fold** thinning in v0.8.0 (v0.7.0: 12,812 and 14,227).
+- **Abundance test loses power and sign when most cells change (>50% majority expansion):** On a 15,170-cell ~66%-majority expansion stress test, every tested method suffers severe unchanged-cell false-positive inflation (Fulcrum 0.8.0: 76.0%, 0.7.0: 87.8%, `miloR`: 80.7%, `propeller`: 100.0%, `cluster_edgeR`: 98.9%), and Fulcrum 0.8.0 also collapses in **TPR (0.0071)** and **sign accuracy (0.167)** vs. `miloR` (**TPR 0.331, sign 0.990**), `propeller` (TPR 0.947, sign 1.000), and `cluster_edgeR` (TPR 0.916, sign 1.000).
+
 ## Why Fulcrum?
 
 - **Clusters hide biology.** Cluster-based pseudobulk (DESeq2/edgeR, scCODA) misses sub-cluster rare states, continuous gradients and transitional cells.
-- **Neighborhood DA breaks under closure.** When one population expands 5×, Milo and CNA call 98.6–99.5% of unchanged cells falsely depleted. Fulcrum: 0.82%.
+- **Neighborhood DA breaks under closure (when a minority expands).** On the internal 5× expansion fixture (50% → 83.3% of a single minority-anchored block), Milo and CNA call 98.6–99.5% of unchanged cells falsely depleted while Fulcrum calls 0.82% (note: when a ~66% majority expands, Fulcrum also suffers closure inflation and loses TPR/sign; see Known issues).
 - **Abundance and expression get conflated.** Fulcrum reports both separately, with gene-level attribution for state shifts.
 
 ## How it works
@@ -112,6 +119,19 @@ res = fl.fit_arrays(
 ```
 
 ## Benchmarks
+
+### Independent Open Benchmark (v0.8.0 beside v0.7.0, Audited)
+
+On the independent open benchmark (`fulcrum-sc==0.8.0` and `0.7.0` from PyPI, default `align='auto'`, CPU):
+
+- **Wins — Real donor-label permutation FWER (100 permutations: Wilk 50 + Kong 50):** Both 0.7.0 and 0.8.0 achieve **3 of 100 (0.03**, 95% CI 0.006 to 0.085; Wilk 2/50, Kong 1/50), vs. `miloR` **9 of 40 (0.225**, CI 0.108 to 0.385; Wilk 2/20, Kong 7/20) and `cluster_edgeR` **12 of 40 (0.300**; Wilk 9/20, Kong 3/20), while `propeller` is 0 of 40 (conservative). Mean false-positive cells drop from 0.7.0 to 0.8.0 (Wilk 164.6 to 95.3 vs. `miloR` 1,231.6; Kong 5.3 to 3.1 vs. `miloR` 608.8).
+- **Dann 2022 planted-DA benchmark (25,000 cells, 12 donors, 2,236 true DA):** Fulcrum 0.8.0 achieves lower FDP (**0.124**, `unchFP` 0.0105, TPR 0.758) than `miloR` (0.362), `CNA` (0.200 at 10% FDR), `propeller` (0.625), and `cluster_edgeR` (0.593) — note 0.124 is still roughly **2.5× the nominal 5% level** (donor-blind `DAseq`: 0.044; `MELD`: 0.016). Ranking depends on tie-breaking: bare `da_padj` AUPRC is 0.686 vs. `miloR` 0.874; with `-log10(padj) + 1e-3 * |lfc|` tie-breaking, Fulcrum 0.8.0 reaches 0.904 vs. `miloR` 0.879; pure `|lfc|` gives 0.901 vs. `miloR` 0.909.
+- **Depth test on recomputed thinned PCA (15,170 cells):** On recomputed PCA, v0.8.0 cuts false DA calls relative to v0.7.0 on both independent splits: Split 1 at 5× thinning **28.2%** (4,278/15,170; exact A-vs-B == B-vs-A swap 4,278) vs. 0.7.0 43.9% (`miloR` 74.3%, `propeller` 35.4%, `cluster_edgeR` 27.3%); Split 2 at 2× **2.1%** (vs. 9.3%) and at 5× **16.4%** (2,489/15,170 vs. 26.6%). (State-shift calls remain 90.0% falsely positive on Split 1 and 88.9% on Split 2; see Known issues.)
+- **1.26M-cell clinical atlas (Perez 2022 SLE PBMC, 261 donors, 1,263,676 cells, CPU):** Completes in **116.9 s** (0.8.0, 38.9% DA) and **126.4 s** (0.7.0, 64.0% DA; peak RSS ~122–127 GB), vs. `propeller` 19.1 s (80.2% DA) and `cluster_edgeR` 5.1 s (68.2% DA; `miloR`/`CNA`/`DAseq` not attempted).
+- **Other nulls & limits:** Exact 0 false calls on `unequal_50x` (0/15,170), `poisson_redraw` (0/10,000), `N = 60,000` structureless Gaussian (0/60,000, 0.27 s CPU), and gene-column shuffle (0/8,000 DA and state flips). On `Ramachandran` 5v5 cirrhotic liver (10 donors), both 0.7.0 and 0.8.0 call 0.0% DA (vs. `miloR` 51.7%, `cluster_edgeR` 55.5%, `propeller` 0.0%). Passing a literal dense 36,601-dim `obsm` embedding timed out (>300 s) on CUDA (standard 30-dim `X_pca` + 36,601-gene `adata.X` passes in 0.18 s).
+
+---
+
 
 All Fulcrum numbers below come from the v0.8.0 official benchmark suite (47/47 CPU and CUDA tests passing), using every cell in every dataset.
 
