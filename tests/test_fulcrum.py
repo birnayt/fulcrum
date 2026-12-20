@@ -1939,9 +1939,13 @@ def test_intrinsic_count_exposure_thinning_null_both_orders():
 
 def test_structureless_gaussian_multi_size_paths():
     """Verify structureless single Gaussian yields 1 leaf and 0 calls across CPU and CUDA size paths."""
-    import torch
+    try:
+        import torch
+        has_cuda = bool(torch.cuda.is_available())
+    except ImportError:
+        has_cuda = False
     rg = np.random.default_rng(8120)
-    for N, dev in [(4000, "cpu"), (20000, "cpu"), (60000, "cuda" if torch.cuda.is_available() else "cpu")]:
+    for N, dev in [(4000, "cpu"), (20000, "cpu"), (60000, "cuda" if has_cuda else "cpu")]:
         Z = rg.normal(0, 1, (N, 12)).astype(np.float32)
         D = 12
         sids = np.array([f"D{i:02d}" for i in range(D)])[rg.integers(0, D, N)]
