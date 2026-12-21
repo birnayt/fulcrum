@@ -8,6 +8,7 @@ import scipy.sparse as sp
 from scipy.stats import t as student_t, f as f_dist, norm
 from .glmm import NullOnlyFit, laplace_score_newton, smyth_eb_shrink, smyth_eb_shrink_batch
 from .gauge import stage2_asymmetric_eb_gauge_batch, _cauchy_mode_batch, _multivariate_cauchy_mode_residual_batch, assess_gauge_ambiguity
+from .gauge import stage2_omnibus_eb_vec
 
 
 def _encode_target_rows(x_target: np.ndarray) -> np.ndarray:
@@ -950,6 +951,94 @@ def _block_contrast_leverage_omnibus(
     return h_cap
 
 
+
+
+def _cauchy_mode_batch_cuda(beta_t, se_t, w_t, max_iter: int = 25):
+    """Exact float64 CUDA match to gauge._cauchy_mode_batch (zero atomicAdd, deterministic)."""
+    import torch
+    B, M = beta_t.shape
+    if M == 0:
+        return torch.zeros(B, dtype=torch.float64, device=beta_t.device)
+    se_med = (
+        torch.median(se_t, dim=1, keepdim=True).values
+        if M % 2 == 1
+        else torch.quantile(se_t, 0.5, dim=1, keepdim=True)
+    )
+    scale2 = torch.clamp(torch.maximum(se_t * se_t, 0.25 * se_med * se_med), min=1e-30)
+    ord_i = torch.argsort(beta_t, dim=1, stable=True)
+    vals = -torch.gather(beta_t, 1, ord_i)
+    w_s = w_t[ord_i]
+    cs = torch.cumsum(w_s, dim=1)
+    idx = torch.clamp(torch.sum(cs < 0.5 * cs[:, -1:], dim=1), 0, M - 1)
+    c = torch.gather(vals, 1, idx[:, None])[:, 0].clone()
+    for _ in range(max_iter):
+        r = beta_t + c[:, None]
+        wt = w_t[None, :] / (scale2 + r * r)
+        denom = torch.clamp(torch.sum(wt, dim=1), min=1e-30)
+        c_new = -torch.sum(wt * beta_t, dim=1) / denom
+        if float(torch.max(torch.abs(c_new - c)).item()) < 1e-7:
+            c = c_new
+            break
+        c = c_new
+    return c
+
+
+def _correlated_sure_witness_batch_cuda(
+    beta_t, se_t, Psi_t, eigvals_t, eigvecs_t, eigvecs_T_t, tau_cap: float, sd_t=None, isd_t=None
+):
+    """Exact float64 CUDA match to correlated_sure_witness_batch (max|dt| <= 1e-14 vs CPU)."""
+    import torch
+    B, M = beta_t.shape
+    if M <= 2 or tau_cap <= 1e-6:
+        return torch.abs(beta_t / torch.clamp(se_t, min=1e-12))
+    pos_mu = eigvals_t[eigvals_t > 1e-8]
+    if pos_mu.numel() == 0:
+        return torch.abs(beta_t / torch.clamp(se_t, min=1e-12))
+    lam_min = min(0.05 / float(pos_mu.max().item()), 0.1 * tau_cap)
+    lam_grid = np.concatenate([[0.0], np.geomspace(max(lam_min, 1e-4), max(tau_cap, 2e-4), 15)])
+    use_rw = sd_t is not None
+    inv_se2 = 1.0 / torch.clamp(se_t * se_t, min=1e-12)
+    n_u = Psi_t.shape[1]
+    if use_rw:
+        beta_u = (beta_t * sd_t[None, :]) @ eigvecs_t
+        Psi_u = ((Psi_t * sd_t[None, None, :]).reshape(B * n_u, M) @ eigvecs_t).reshape(B, n_u, M)
+        Psi_w2u = ((Psi_t * (inv_se2 * isd_t[None, :])[:, None, :]).reshape(B * n_u, M) @ eigvecs_t).reshape(B, n_u, M)
+    else:
+        beta_u = beta_t @ eigvecs_t
+        Psi_u = (Psi_t.reshape(B * n_u, M) @ eigvecs_t).reshape(B, n_u, M)
+        Psi_w2u = ((Psi_t * inv_se2[:, None, :]).reshape(B * n_u, M) @ eigvecs_t).reshape(B, n_u, M)
+    cross_ev = torch.sum(Psi_w2u * Psi_u, dim=1)
+    best_sure = torch.full((B,), float("inf"), dtype=torch.float64, device=beta_t.device)
+    best_lam = torch.zeros(B, dtype=torch.float64, device=beta_t.device)
+    best_beta = beta_t.clone()
+    for lam in lam_grid:
+        h_ev = 1.0 / (1.0 + float(lam) * eigvals_t)
+        b_s = (beta_u * h_ev[None, :]) @ eigvecs_T_t
+        if use_rw:
+            b_s = b_s * isd_t[None, :]
+        diff = b_s - beta_t
+        rss = torch.sum((diff * diff) * inv_se2, dim=1)
+        sure = rss + 2.0 * (cross_ev @ h_ev)
+        imp = sure < best_sure
+        if torch.any(imp):
+            best_sure = torch.where(imp, sure, best_sure)
+            best_lam = torch.where(imp, torch.full_like(best_lam, float(lam)), best_lam)
+            best_beta = torch.where(imp[:, None], b_s, best_beta)
+    best_se = se_t.clone()
+    nz = best_lam > 0.0
+    if torch.any(nz):
+        var_raw = torch.clamp(torch.sum(Psi_t[nz] * Psi_t[nz], dim=1), min=1e-12)
+        h_best = 1.0 / (1.0 + best_lam[nz, None] * eigvals_t[None, :])
+        Bn = int(nz.sum().item())
+        Psi_s = ((Psi_u[nz] * h_best[:, None, :]).reshape(Bn * n_u, M) @ eigvecs_T_t).reshape(Bn, n_u, M)
+        if use_rw:
+            Psi_s = Psi_s * isd_t[None, None, :]
+        var_s = torch.clamp(torch.sum(Psi_s * Psi_s, dim=1), min=1e-12)
+        ratio = torch.sqrt(var_s / var_raw)
+        best_se[nz] = se_t[nz] * ratio
+    return torch.abs(best_beta / torch.clamp(best_se, min=1e-12))
+
+
 def run_exchangeable_da_inference(
     null_leaf: NullOnlyFit,
     C_leaf: np.ndarray,
@@ -971,6 +1060,7 @@ def run_exchangeable_da_inference(
     mc_tol: float | None = None,
     max_draws: int = 32768,
     leaf_degrees: np.ndarray | None = None,
+    device: str = "cpu",
 ) -> dict:
     """
     Sequential self-stopping, block-streamed, heteroscedasticity-robust, block-exchangeable DA calibration:
@@ -1162,24 +1252,25 @@ def run_exchangeable_da_inference(
             tr_c1 = np.sum(C1 * C1, axis=(2, 3))
             tr2_g = np.sum(d_val * d_val * (1.0 - 2.0 * h_raw), axis=1) + tr_c0 + 2.0 * tr_01 + tr_c1
             df_des = np.clip((tr_g * tr_g) / np.maximum(tr2_g, 1e-30), 1.0, df_full)
-        return T_w, Qt, inv_1mh, df_des
+        return T_w, Qt, inv_1mh, df_des, (Qd_svd * keep_d[:, None, :])
 
     def _eval_omnibus_block(
         Xp_blk: np.ndarray,
         r0_blk: np.ndarray,
         sr_blk: np.ndarray,
         cached_design: tuple | None = None,
-    ) -> np.ndarray:
+        return_eb: bool = False,
+    ):
         """Evaluate exact q-DoF Smyth-HC2 omnibus Rao score F-tail pivot via orthonormal residual form."""
         Bb = sr_blk.shape[0]
         if cached_design is not None:
-            T_w, Qt, inv_1mh, df_des = cached_design
+            T_w, Qt, inv_1mh, df_des, Q_draw_b = cached_design
             if T_w.shape[0] == 1 and Bb > 1:
                 T_w = np.broadcast_to(T_w, (Bb, D, T_w.shape[2], M))
                 Qt = np.broadcast_to(Qt, (Bb, M, D, Qt.shape[3]))
                 df_des = np.broadcast_to(df_des, (Bb, M))
         else:
-            T_w, Qt, inv_1mh, df_des = _prepare_omnibus_design(Xp_blk)
+            T_w, Qt, inv_1mh, df_des, Q_draw_b = _prepare_omnibus_design(Xp_blk)
 
         sr_w = sr_blk * inv_sqrt_W0[None, :, :]
         z_q = np.einsum("bmdr,bdm->bmr", Qt, sr_w, optimize=True)
@@ -1206,7 +1297,13 @@ def run_exchangeable_da_inference(
         r_final = f0 + np.einsum("bdjm,bj->bdm", T_w, c_q, optimize=True)
         Q_adj = np.maximum(np.sum(r_final * r_final, axis=1), 0.0)
         F_omni = Q_adj / (float(q) * phi_post)
-        return -f_dist.logsf(F_omni, float(q), df_tot)
+        t_out = -f_dist.logsf(F_omni, float(q), df_tot)
+        if return_eb:
+            eb_vec_0, resp_0, pi0_0 = stage2_omnibus_eb_vec(
+                Q_draw_b[0], r_final[0], W0, phi_post[0], v_tilde, float(q)
+            )
+            return t_out, eb_vec_0, resp_0, pi0_0
+        return t_out
 
     # Pure mathematical regime split: exact stratified permutation whenever a discrete exchangeable group exists (b_exact > 0)
     rng = np.random.default_rng(seed)
@@ -1256,21 +1353,21 @@ def run_exchangeable_da_inference(
         else:
             leaf_beta_eb_smooth = ((eb_obs[0] @ eigvecs_L) * h_ev) @ eigvecs_L.T
         leaf_beta_raw = beta_obs_adj
+        leaf_beta_eb_vec = leaf_beta_eb_smooth[:, None]
         leaf_se = se_obs[0]
         obs_design_q = None
     else:
         obs_design_1 = None
         obs_design_q = _prepare_omnibus_design(Xp_obs[None, :, :])
-        obs_max_abs = _eval_omnibus_block(
-            Xp_obs[None, :, :], r0_obs[None, :, :], sr_obs[None, :, :], cached_design=obs_design_q
-        )[0]
+        om_t, leaf_beta_eb_vec, leaf_resp_null, pi0_hat = _eval_omnibus_block(
+            Xp_obs[None, :, :], r0_obs[None, :, :], sr_obs[None, :, :], cached_design=obs_design_q, return_eb=True
+        )
+        obs_max_abs = om_t[0]
         c_hat = 0.0
-        pi0_hat = 1.0
         lam_obs = 0.0
         leaf_beta_raw = np.zeros(M, dtype=np.float64)
         leaf_beta_eb_smooth = np.zeros(M, dtype=np.float64)
         leaf_se = np.zeros(M, dtype=np.float64)
-        leaf_resp_null = np.ones(M, dtype=np.float64)
 
     # Degenerate discrete design with 0 non-trivial orbits (e.g. 1-vs-1)
     if use_perm and b_nontrivial == 0:
@@ -1290,6 +1387,7 @@ def run_exchangeable_da_inference(
             "n_draws_capped": False,
             "leaf_beta_raw": leaf_beta_raw,
             "leaf_beta_eb": leaf_beta_eb_smooth,
+        "leaf_beta_eb_vec": leaf_beta_eb_vec,
             "leaf_se": leaf_se,
             "leaf_pval": ones_m,
             "leaf_fdr": ones_m.copy(),
@@ -1329,26 +1427,122 @@ def run_exchangeable_da_inference(
     )
     omni_med_list: list[float] = []
 
+    _cuda_ctx = None
+    if q == 1 and not has_blocks and device in ("cuda", "auto") and M >= 16:
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                _dev = _torch.device("cuda")
+                _ev_t = _torch.as_tensor(eigvals_L, dtype=_torch.float64, device=_dev)
+                _evec_t = _torch.as_tensor(eigvecs_L, dtype=_torch.float64, device=_dev)
+                _evec_T_t = _evec_t.T.contiguous()
+                _sd_t = _torch.sqrt(_torch.clamp(_torch.as_tensor(leaf_degrees, dtype=_torch.float64, device=_dev), min=1e-30)) if leaf_degrees is not None else None
+                _isd_t = (1.0 / _sd_t) if _sd_t is not None else None
+                _cuda_ctx = (
+                    _torch, _dev,
+                    _torch.as_tensor(W0, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(sqrt_W0, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(inv_sqrt_W0, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(U0_w, dtype=_torch.float64, device=_dev) if U0_w is not None else None,
+                    _torch.as_tensor(h0_mat, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(h0_raw, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(X0, dtype=_torch.float64, device=_dev) if P0 > 0 else None,
+                    _torch.as_tensor(X0_pairs, dtype=_torch.float64, device=_dev) if (P0 > 0 and X0_pairs is not None) else None,
+                    _torch.as_tensor(X0W0X0_inv, dtype=_torch.float64, device=_dev) if P0 > 0 else None,
+                    _torch.as_tensor(r0_obs, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(sr_obs, dtype=_torch.float64, device=_dev),
+                    _torch.as_tensor(w_g_norm, dtype=_torch.float64, device=_dev),
+                    _ev_t, _evec_t, _evec_T_t, _sd_t, _isd_t,
+                )
+        except ImportError:
+            _cuda_ctx = None
+
+    def _eval_perm_chunk_cpu(x_chunk: np.ndarray) -> np.ndarray:
+        nb = x_chunk.shape[0]
+        r0_b = np.broadcast_to(r0_obs[None, :, :], (nb, D, M))
+        sr_b = np.broadcast_to(sr_obs[None, :, :], (nb, D, M))
+        if q == 1:
+            b_b, se_b, Psi_b, df_b = _eval_1dof_block(x_chunk, r0_b, sr_b, cached_design=None)
+            c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm)
+            b_adj_b = b_b + c_b[:, None]
+            t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
+            _, _, _, t_sure_b = correlated_sure_witness_batch(
+                b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
+            )
+            return -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
+        return _eval_omnibus_block(x_chunk, r0_b, sr_b, cached_design=None)
+
     def _eval_and_ingest_perm(draws_arr: np.ndarray) -> None:
         n_tot = draws_arr.shape[0]
-        for s0 in range(0, n_tot, B_blk_max):
-            s1 = min(s0 + B_blk_max, n_tot)
-            nb = s1 - s0
-            r0_b = np.broadcast_to(r0_obs[None, :, :], (nb, D, M))
-            sr_b = np.broadcast_to(sr_obs[None, :, :], (nb, D, M))
-            if q == 1:
+        if q == 1 and _cuda_ctx is not None:
+            (_torch, _dev, W0_t, sw_t, isw_t, U0_t, h0_t, h0_raw_t, X0_t, X0p_t, K_t, r0_t, sr_t, wg_t, ev_t, evec_t, evec_T_t, sd_t, isd_t) = _cuda_ctx
+            for s0 in range(0, n_tot, B_blk_max):
+                s1 = min(s0 + B_blk_max, n_tot)
+                nb = s1 - s0
                 x_b = draws_arr[s0:s1]
-                b_b, se_b, Psi_b, df_b = _eval_1dof_block(x_b, r0_b, sr_b, cached_design=None)
-                c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm)
-                b_adj_b = b_b + c_b[:, None]
-                t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
-                _, _, _, t_sure_b = correlated_sure_witness_batch(
-                    b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
-                )
-                null_chunk = -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
-            else:
-                Xp_b = draws_arr[s0:s1]
-                null_chunk = _eval_omnibus_block(Xp_b, r0_b, sr_b, cached_design=None)
+                with _torch.no_grad():
+                    xb_t = _torch.as_tensor(x_b, dtype=_torch.float64, device=_dev)
+                    ux_t = xb_t[:, :, None] * sw_t[None, :, :]
+                    if U0_t is not None:
+                        proj_t = _torch.einsum("mdr,bdm->bmr", U0_t, ux_t)
+                        ux_t = ux_t - _torch.einsum("mdr,bmr->bdm", U0_t, proj_t)
+                    xo_t = ux_t * isw_t[None, :, :]
+                    wxo_t = W0_t[None, :, :] * xo_t
+                    info_t = _torch.clamp(_torch.sum(xo_t * wxo_t, dim=1), min=1e-12)
+                    hp_t = (xo_t * wxo_t) / info_t[:, None, :]
+                    h_tot_t = _torch.clamp(h0_t[None, :, :] + hp_t, 0.0, 0.90)
+                    inv_1mh_t = 1.0 / (1.0 - h_tot_t)
+                    sqrt_inv_1mh_t = _torch.sqrt(inv_1mh_t)
+                    d_val_t = hp_t * inv_1mh_t
+                    h_raw_t = _torch.clamp(h0_raw_t[None, :, :] + hp_t, 0.0, 1.0)
+                    tr_g_t = _torch.sum(d_val_t * (1.0 - h_raw_t), dim=1)
+                    if X0p_t is not None:
+                        wd_t = W0_t[None, :, :] * d_val_t
+                        C0_t = (wd_t.permute(0, 2, 1).reshape(nb * M, D) @ X0p_t).reshape(nb, M, P0, P0)
+                        KC0_t = _torch.matmul(K_t[None, :, :, :], C0_t)
+                        tr_c0_t = _torch.sum(KC0_t * KC0_t.transpose(2, 3), dim=(2, 3))
+                        v0_t = ((wd_t * xo_t).permute(0, 2, 1).reshape(nb * M, D) @ X0_t).reshape(nb, M, P0) / _torch.sqrt(info_t)[:, :, None]
+                        kv0_t = _torch.matmul(K_t[None, :, :, :], v0_t[:, :, :, None])[:, :, :, 0]
+                        v0kv0_t = _torch.sum(v0_t * kv0_t, dim=2)
+                        tu_t = _torch.sum(d_val_t * hp_t, dim=1) ** 2
+                        tr2_g_t = _torch.sum(d_val_t * d_val_t * (1.0 - 2.0 * h_raw_t), dim=1) + tr_c0_t + 2.0 * v0kv0_t + tu_t
+                    elif U0_t is not None:
+                        C0_u = _torch.einsum("mdr,bdm,mds->bmrs", U0_t, d_val_t, U0_t)
+                        tr_c0_t = _torch.sum(C0_u * C0_u, dim=(2, 3))
+                        v0_u = _torch.einsum("mdr,bdm->bmr", U0_t, d_val_t * (ux_t / _torch.sqrt(info_t)[:, None, :]))
+                        tr_01_t = _torch.sum(v0_u * v0_u, dim=2)
+                        tu_t = _torch.sum(d_val_t * hp_t, dim=1) ** 2
+                        tr2_g_t = _torch.sum(d_val_t * d_val_t * (1.0 - 2.0 * h_raw_t), dim=1) + tr_c0_t + 2.0 * tr_01_t + tu_t
+                    else:
+                        tu_t = _torch.sum(d_val_t * hp_t, dim=1) ** 2
+                        tr2_g_t = _torch.sum(d_val_t * d_val_t * (1.0 - 2.0 * h_raw_t), dim=1) + tu_t
+                    df_des_np = _torch.clamp((tr_g_t * tr_g_t) / _torch.clamp(tr2_g_t, min=1e-30), 1.0, float(df_full)).cpu().numpy()
+
+                    score_t = _torch.sum(xo_t * sr_t[None, :, :], dim=1)
+                    beta_t = score_t / info_t
+                    rf_t = r0_t[None, :, :] - beta_t[:, None, :] * wxo_t
+                    a_hc_t = (xo_t * xo_t) * (rf_t * rf_t) * inv_1mh_t / info_t[:, None, :]
+                    Psi_t = (xo_t * rf_t * sqrt_inv_1mh_t) / info_t[:, None, :]
+                    Psi_t = Psi_t - _torch.mean(Psi_t, dim=1, keepdim=True)
+                    phi_hc_raw_np = _torch.clamp(_torch.sum(a_hc_t, dim=1), min=1e-4).cpu().numpy()
+                    sp_hc_np, d0_b_np = smyth_eb_shrink_batch(phi_hc_raw_np, df_des_np)
+                    phi_post_np = np.maximum(sp_hc_np, phi_min)
+                    df_b = np.minimum(d0_b_np, 1e4)[:, None] + df_des_np
+                    se_t = _torch.sqrt(_torch.as_tensor(phi_post_np, dtype=_torch.float64, device=_dev) / info_t)
+                    c_t = _cauchy_mode_batch_cuda(beta_t, _torch.clamp(se_t, min=1e-8), wg_t)
+                    b_adj_t = beta_t + c_t[:, None]
+                    t_leaf_t = _torch.abs(b_adj_t / _torch.clamp(se_t, min=1e-12))
+                    t_sure_t = _correlated_sure_witness_batch_cuda(
+                        b_adj_t, se_t, Psi_t, ev_t, evec_t, evec_T_t, tau_comp, sd_t, isd_t
+                    )
+                    t_max_np = _torch.maximum(t_leaf_t, t_sure_t).cpu().numpy()
+                    null_chunk = -student_t.logsf(t_max_np, df=df_b)
+                tracker.update(null_chunk)
+            return
+
+        for s0 in range(0, n_tot, B_blk_max):
+            null_chunk = _eval_perm_chunk_cpu(draws_arr[s0 : min(s0 + B_blk_max, n_tot)])
+            if q > 1:
                 omni_med_list.append(float(np.median(null_chunk)))
             tracker.update(null_chunk)
 
@@ -1459,6 +1653,7 @@ def run_exchangeable_da_inference(
         "n_draws_capped": bool(n_draws_capped),
         "leaf_beta_raw": leaf_beta_raw,
         "leaf_beta_eb": leaf_beta_eb_smooth,
+        "leaf_beta_eb_vec": leaf_beta_eb_vec,
         "leaf_se": leaf_se,
         "leaf_pval": leaf_pval,
         "leaf_fdr": leaf_fdr,

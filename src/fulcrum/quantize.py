@@ -327,7 +327,7 @@ def _1d_exact_gmm_bic_cuda(
 
 
 
-def _streaming_accumulate_cpu(
+def _streaming_accumulate_cpu_serial(
     Z32: np.ndarray,
     leaf_centroids: np.ndarray,
     leaf_iso_vars: np.ndarray,
@@ -338,6 +338,8 @@ def _streaming_accumulate_cpu(
     q_cand: int,
     mass_cut: float,
     leaf_k_eff: np.ndarray | None = None,
+    z_mean_pre: np.ndarray | None = None,
+    chunk_size: int = 16384,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Single-pass streaming CPU accumulation of C_leaf (D,M), C2_leaf (D,M), and G = P^T W P (M,M)."""
     N, K = Z32.shape
@@ -348,7 +350,7 @@ def _streaming_accumulate_cpu(
     cell_map = np.empty(N, dtype=np.int32)
 
     # Centered float64 quadratic distances & consistent K-dim isotropic log-det (O(N * q_use^2) sparse)
-    z_mean = np.mean(Z32, axis=0, dtype=np.float64)
+    z_mean = z_mean_pre if z_mean_pre is not None else np.mean(Z32, axis=0, dtype=np.float64)
     C64 = np.asarray(leaf_centroids, dtype=np.float64) - z_mean[None, :]
     c_norm2 = np.sum(C64 * C64, axis=1)
     med_var = max(float(np.median(leaf_iso_vars)), 1e-12)
@@ -357,7 +359,7 @@ def _streaming_accumulate_cpu(
     k_det = leaf_k_eff if leaf_k_eff is not None else float(K)
     log_prior = np.log(np.maximum(leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
 
-    chunk = 16384
+    chunk = int(chunk_size)
     q_use = min(q_cand, M)
     for start in range(0, N, chunk):
         end = min(start + chunk, N)
@@ -502,11 +504,13 @@ def _streaming_accumulate_cuda(
     return C_leaf.cpu().numpy(), C2_leaf.cpu().numpy(), G.cpu().numpy(), cell_map
 
 
-def project_leaf_values_streaming(
+def _project_leaf_values_streaming_serial(
     Z: np.ndarray,
     qm: QuantizedManifold,
     leaf_values: np.ndarray,
     device: str = "auto",
+    z_mean_pre: np.ndarray | None = None,
+    cpu_chunk_size: int = 16384,
 ) -> np.ndarray:
     """Stream soft posterior projection P @ leaf_values in O(N * q_cand * V) without storing P."""
     Z32 = np.asarray(Z, dtype=np.float32)
@@ -523,7 +527,7 @@ def project_leaf_values_streaming(
     med_var = max(float(np.median(qm.leaf_iso_vars)), 1e-12)
     vars_safe = np.maximum(qm.leaf_iso_vars, max(med_var * 1e-6, 1e-12))
     k_det = qm.leaf_k_eff if qm.leaf_k_eff is not None else float(K)
-    z_mean = np.mean(Z32, axis=0, dtype=np.float64)
+    z_mean = z_mean_pre if z_mean_pre is not None else np.mean(Z32, axis=0, dtype=np.float64)
     torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
     q_use = min(qm.q_cand, M)
     out = np.empty((N, n_cols), dtype=np.float64)
@@ -575,7 +579,7 @@ def project_leaf_values_streaming(
         c_norm2 = np.sum(C64 * C64, axis=1)
         inv_2var = 1.0 / (2.0 * vars_safe)
         log_prior = np.log(np.maximum(qm.leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
-        chunk = 16384
+        chunk = int(cpu_chunk_size)
         for start in range(0, N, chunk):
             end = min(start + chunk, N)
             Zc = Z32[start:end].astype(np.float64) - z_mean[None, :]
@@ -632,16 +636,18 @@ def _weighted_moments_chunked(
             n_eff = (mass * mass) / max(w_sq, 1e-30)
             wn = w_sub / max(mass, 1e-30)
             s1 = torch.zeros(K, dtype=torch.float64, device=torch_dev)
-            s2 = torch.zeros((K, K), dtype=torch.float64, device=torch_dev)
             ch = 131072
             for s in range(0, n_idx, ch):
                 e = min(s + ch, n_idx)
                 Zb = Z_gpu[idx_t[s:e]].to(torch.float64)
-                wb = wn[s:e]
-                s1 += wb @ Zb
-                s2 += (Zb.T * wb) @ Zb
+                s1 += wn[s:e] @ Zb
+            cov_t = torch.zeros((K, K), dtype=torch.float64, device=torch_dev)
+            for s in range(0, n_idx, ch):
+                e = min(s + ch, n_idx)
+                Zc = Z_gpu[idx_t[s:e]].to(torch.float64) - s1
+                cov_t += (Zc.T * wn[s:e]) @ Zc
             mu = s1.cpu().numpy()
-            cov = s2.cpu().numpy() - np.outer(mu, mu)
+            cov = cov_t.cpu().numpy()
             cov = 0.5 * (cov + cov.T)
             return mu, cov, mass, n_eff
 
@@ -657,16 +663,17 @@ def _weighted_moments_chunked(
         cov = (Xc.T * wn) @ Xc
     else:
         s1 = np.zeros(K, dtype=np.float64)
-        s2 = np.zeros((K, K), dtype=np.float64)
         ch = 65536
         for s in range(0, n_idx, ch):
             e = min(s + ch, n_idx)
             Zb = Z32[indices[s:e]].astype(np.float64, copy=False)
-            wb = wn[s:e]
-            s1 += wb @ Zb
-            s2 += (Zb.T * wb) @ Zb
+            s1 += wn[s:e] @ Zb
         mu = s1
-        cov = s2 - np.outer(mu, mu)
+        cov = np.zeros((K, K), dtype=np.float64)
+        for s in range(0, n_idx, ch):
+            e = min(s + ch, n_idx)
+            Zc = Z32[indices[s:e]].astype(np.float64, copy=False) - mu
+            cov += (Zc.T * wn[s:e]) @ Zc
     cov = 0.5 * (cov + cov.T)
     return mu, cov, mass, n_eff
 
@@ -874,3 +881,103 @@ def build_quantized_manifold(
         mass_cut=mass_cut,
         leaf_k_eff=leaf_k_eff_arr,
     )
+
+
+def _cpu_worker_budget() -> int:
+    import os
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail = os.cpu_count() or 1
+    raw = os.environ.get("OMP_NUM_THREADS") or os.environ.get("OPENBLAS_NUM_THREADS")
+    if raw:
+        try:
+            n = min(int(raw), avail)
+        except ValueError:
+            n = avail
+    else:
+        n = avail
+    return max(1, min(n, 16))
+
+
+def _streaming_accumulate_cpu(
+    Z32: np.ndarray,
+    leaf_centroids: np.ndarray,
+    leaf_iso_vars: np.ndarray,
+    leaf_masses: np.ndarray,
+    cell_weights: np.ndarray,
+    donor_codes: np.ndarray,
+    D: int,
+    q_cand: int,
+    mass_cut: float,
+    leaf_k_eff: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """RSS-bounded deterministic 16-chunk parallel CPU accumulation (exact thread-count invariance)."""
+    import concurrent.futures
+
+    N = Z32.shape[0]
+    nw = _cpu_worker_budget()
+    if N < 32768 or nw <= 1:
+        return _streaming_accumulate_cpu_serial(
+            Z32, leaf_centroids, leaf_iso_vars, leaf_masses, cell_weights, donor_codes, D, q_cand, mass_cut, leaf_k_eff
+        )
+    z_mean_full = np.mean(Z32, axis=0, dtype=np.float64)
+    n_chunks = 16
+    edges = np.linspace(0, N, n_chunks + 1, dtype=int)
+    chunks = [(int(edges[i]), int(edges[i + 1])) for i in range(n_chunks) if edges[i + 1] > edges[i]]
+
+    def _run_chunk(se: tuple[int, int]):
+        s, e = se
+        return _streaming_accumulate_cpu_serial(
+            Z32[s:e], leaf_centroids, leaf_iso_vars, leaf_masses, cell_weights[s:e], donor_codes[s:e],
+            D, q_cand, mass_cut, leaf_k_eff, z_mean_pre=z_mean_full, chunk_size=2048,
+        )
+
+    M = len(leaf_masses)
+    C_tot = np.zeros((D, M), dtype=np.float64)
+    C2_tot = np.zeros((D, M), dtype=np.float64)
+    G_tot = np.zeros((M, M), dtype=np.float64)
+    dom_out = np.empty(N, dtype=np.int32)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=nw) as ex:
+        futs = [ex.submit(_run_chunk, se) for se in chunks]
+        for (s, e), ft in zip(chunks, futs):
+            Cp, C2p, Gp, dp = ft.result()
+            C_tot += Cp
+            C2_tot += C2p
+            G_tot += Gp
+            dom_out[s:e] = dp
+    return C_tot, C2_tot, G_tot, dom_out
+
+
+def project_leaf_values_streaming(
+    Z: np.ndarray,
+    qm: QuantizedManifold,
+    leaf_values: np.ndarray,
+    device: str = "auto",
+) -> np.ndarray:
+    """RSS-bounded deterministic 16-chunk parallel CPU (or GPU) soft posterior projection P @ leaf_values."""
+    import concurrent.futures
+
+    Z32 = np.asarray(Z, dtype=np.float32)
+    V = np.asarray(leaf_values, dtype=np.float64)
+    squeeze = V.ndim == 1
+    N = Z32.shape[0]
+    torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
+    nw = _cpu_worker_budget()
+    if torch_dev is not None or N < 32768 or nw <= 1 or len(qm.leaf_masses) <= 1:
+        return _project_leaf_values_streaming_serial(Z32, qm, leaf_values, device=device)
+    z_mean_full = np.mean(Z32, axis=0, dtype=np.float64)
+    n_chunks = 16
+    edges = np.linspace(0, N, n_chunks + 1, dtype=int)
+    chunks = [(int(edges[i]), int(edges[i + 1])) for i in range(n_chunks) if edges[i + 1] > edges[i]]
+    V2 = V[:, None] if squeeze else V
+    out = np.empty((N, V2.shape[1]), dtype=np.float64)
+    def _run_proj(se: tuple[int, int]):
+        s, e = se
+        return _project_leaf_values_streaming_serial(Z32[s:e], qm, V2, "cpu", z_mean_full, 2048)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=nw) as ex:
+        futs = [ex.submit(_run_proj, se) for se in chunks]
+        for (s, e), ft in zip(chunks, futs):
+            out[s:e] = ft.result()
+    return out[:, 0] if squeeze else out

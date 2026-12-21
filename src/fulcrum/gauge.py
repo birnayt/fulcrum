@@ -431,3 +431,68 @@ def assess_gauge_ambiguity(
             c_alt = float(_cauchy_mode_batch(b[None, :], s[None, :], w_alt / w_alt_sum)[0])
             return ref_share, float((c_alt - float(c_opt)) / math.log(2.0))
     return ref_share, None
+
+
+
+def stage2_omnibus_eb_vec(
+    Q_draw: np.ndarray,        # (D, r_q): shared orthonormal contrast basis across all M leaves
+    r_final: np.ndarray,       # (D, M): f0 + T_w @ c_q = sqrt(W0) * delta_eta
+    W0: np.ndarray,            # (D, M): null GLMM weights
+    phi_post: np.ndarray,      # (M,)
+    v_tilde: np.ndarray,       # (M,)
+    q_dof: float,
+    n_em: int = 25,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Exact O(q)-equivariant, inverse-free (cond=1) isotropic EB shrinkage for multi-DoF omnibus contrasts.
+
+    Projects the weighted RMS log-fold residual r_final / sqrt(sum_d W0) onto the shared orthonormal
+    contrast basis Q_draw (M, r_q), fits an O(q)-invariant radial scale mixture (1 point mass + 10
+    isotropic Gaussian slabs) purely from Mahalanobis energy Q_m = ||r_final||^2 / phi_post and
+    effective sampling variance se2_m = phi_post / sum_d W0, and returns (beta_eb_vec, resp_null, pi0).
+    Zero matrix inversion -> cond=1.0, shrunk root-mean-square log2 deviation across samples, O(q) invariance to <= 1e-13.
+    """
+    D_n, r_q = Q_draw.shape
+    M = r_final.shape[1]
+    if M == 0 or r_q == 0 or D_n == 0:
+        return np.zeros((M, r_q), dtype=np.float64), np.ones(M, dtype=np.float64), 1.0
+
+    w_sum = np.maximum(np.sum(W0, axis=0), 1e-12)  # (M,)
+    # Shared-basis RMS log-fold shift vector: u_m = Q_draw^T (r_final_m / sqrt(sum_d W0_dm))
+    u_vec = (r_final / np.sqrt(w_sum)[None, :]).T @ Q_draw  # (M, r_q), cond = 1.0!
+
+    inv_phi = 1.0 / np.maximum(phi_post, 1e-8)
+    Q_m = np.maximum(np.sum(r_final * r_final, axis=0) * inv_phi, 0.0)  # (M,)
+    se2_m = np.maximum(phi_post / w_sum, 1e-12)  # (M,)
+    u_norm2 = np.maximum(np.sum(u_vec * u_vec, axis=1), 0.0)
+    se_med = max(float(np.median(np.sqrt(se2_m))), 1e-4)
+    max_norm = max(float(np.sqrt(np.max(u_norm2))), 4.0 * se_med)
+
+    n_grid = 10
+    s_lo = 2.0 * se_med
+    s_hi = max(4.0 * se_med, max_norm)
+    sig2 = (s_lo * ((s_hi / s_lo) ** (np.arange(n_grid, dtype=np.float64) / max(n_grid - 1, 1)))) ** 2
+
+    ratio = se2_m[:, None] / (se2_m[:, None] + sig2[None, :])  # (M, G)
+    log_lik = np.empty((M, 1 + n_grid), dtype=np.float64)
+    log_lik[:, 0] = -0.5 * Q_m
+    log_lik[:, 1:] = 0.5 * float(q_dof) * np.log(np.maximum(ratio, 1e-30)) - 0.5 * Q_m[:, None] * ratio
+
+    w = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
+    pi = np.full(1 + n_grid, 0.5 / n_grid, dtype=np.float64)
+    pi[0] = 0.5
+    for _ in range(n_em):
+        lp = log_lik + np.log(np.maximum(pi, 1e-30))[None, :]
+        mx = np.max(lp, axis=1, keepdims=True)
+        ex = np.exp(lp - mx)
+        resp = ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-30)
+        pi = np.maximum(w @ resp, 1e-12)
+        pi /= np.sum(pi)
+
+    lp = log_lik + np.log(np.maximum(pi, 1e-30))[None, :]
+    mx = np.max(lp, axis=1, keepdims=True)
+    ex = np.exp(lp - mx)
+    resp = ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-30)
+    resp_null = resp[:, 0]
+    shrink = np.sum(resp[:, 1:] * (1.0 - ratio), axis=1)
+    beta_eb_vec = shrink[:, None] * u_vec
+    return beta_eb_vec, resp_null, float(pi[0])

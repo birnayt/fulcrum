@@ -20,7 +20,7 @@ class FulcrumResult:
     """Result container returned by fulcrum.fit() and fulcrum.fit_arrays()."""
     da_lfc: np.ndarray              # (N,) closure-invariant, EB-regularized log2 fold change (0 for multi-DoF omnibus)
     da_fdr: np.ndarray              # (N,) posterior-expected cell-level Grenander local FDR (gated by leaf BH)
-    da_score: np.ndarray            # (N,) continuous -log10 tail abundance shift score
+    da_score: np.ndarray            # (N,) continuous EB-shrunk posterior abundance shift score (||P @ beta_eb||_2 / ln 2)
     da_sig: np.ndarray              # (N,) bool significant DA calls (da_fdr <= alpha)
     birth_index: np.ndarray         # (N,) de novo state birth index in [0, 1]
     normal_disp: np.ndarray         # (N,) normal-bundle displacement magnitude
@@ -50,10 +50,18 @@ class FulcrumResult:
     n_draws_capped: bool = False    # True if sequential self-stopping reached max_draws ceiling
     reference_weight_share: float = 1.0  # Spectral heat-trace gauge weight supporting chosen reference
     alt_reference_lfc_shift: float | None = None  # Alternative reference shift (log2) if ref share < 0.5
+    da_neglog10_p: np.ndarray | None = None  # (N,) -log10 tail abundance shift score
+    intrinsic_skipped_non_count: bool = False
+    intrinsic_skipped_reason: str | None = None
 
     def gene_table(self, top_n: int = 30) -> pd.DataFrame:
         """Return top genes driving intrinsic transcriptional state shifts."""
         if self.intrinsic is None:
+            if self.intrinsic_skipped_non_count:
+                raise ValueError(
+                    f"Intrinsic state-shift testing was skipped ({self.intrinsic_skipped_reason}); "
+                    "pass raw counts via layer= or set allow_non_count=True to opt in."
+                )
             raise ValueError("Intrinsic state-shift testing was not enabled (pass test_intrinsic=True).")
         gnames = (
             self.gene_names
@@ -211,6 +219,53 @@ def _build_empty_latent_result(
     )
 
 
+
+
+def _detect_non_count_matrix(X_expr) -> tuple[bool, str]:
+    """Exact zero-heuristic non-count check over ALL nonzero entries (streaming, never a prefix sample)."""
+    if X_expr is None:
+        return False, ""
+    if sp.issparse(X_expr):
+        data = np.asarray(X_expr.data)
+        if data.size == 0:
+            return False, ""
+        if np.issubdtype(data.dtype, np.floating):
+            if np.any(~np.isfinite(data)) or np.any(data < 0.0) or np.any(data != np.floor(data)):
+                return True, "expression matrix contains non-integer or negative values"
+        elif np.any(data < 0):
+            return True, "expression matrix contains negative values"
+        nz = data[data != 0]
+        if nz.size > 0 and float(np.min(nz)) == 1.0 and float(np.max(nz)) == 1.0:
+            return True, "expression matrix is strictly binary (0/1 only)"
+        return False, ""
+    n_rows = int(X_expr.shape[0])
+    min_nz = np.inf
+    max_nz = -np.inf
+    any_nz = False
+    for s in range(0, n_rows, 8192):
+        blk = X_expr[s : min(s + 8192, n_rows)]
+        arr = np.asarray(blk.data) if sp.issparse(blk) else np.asarray(blk)
+        if arr.size == 0:
+            continue
+        if np.issubdtype(arr.dtype, np.floating):
+            if np.any(~np.isfinite(arr)) or np.any(arr < 0.0) or np.any(arr != np.floor(arr)):
+                return True, "expression matrix contains non-integer or negative values"
+        elif np.any(arr < 0):
+            return True, "expression matrix contains negative values"
+        nz = arr[arr != 0]
+        if nz.size > 0:
+            any_nz = True
+            lo = float(np.min(nz))
+            hi = float(np.max(nz))
+            if lo < min_nz:
+                min_nz = lo
+            if hi > max_nz:
+                max_nz = hi
+    if any_nz and min_nz == 1.0 and max_nz == 1.0:
+        return True, "expression matrix is strictly binary (0/1 only)"
+    return False, ""
+
+
 def fit_arrays(
     Z: np.ndarray,
     sample_ids: np.ndarray,
@@ -228,6 +283,7 @@ def fit_arrays(
     sample_blocks: np.ndarray | list | None = None,
     exposure_norm: str = "auto",
     expression_source: str = "X",
+    allow_non_count: bool = False,
 ) -> FulcrumResult:
     """
     Core NumPy/SciPy API for Fulcrum. Works directly on an embedding matrix Z (N, K),
@@ -369,6 +425,7 @@ def fit_arrays(
         seed=seed,
         sample_blocks=blocks_aligned,
         leaf_degrees=np.sum(qm.gram_leaves, axis=1),
+        device=device,
     )
 
     if da_res["reference_weight_share"] < 0.5 and da_res["alt_reference_lfc_shift"] is not None:
@@ -405,18 +462,39 @@ def fit_arrays(
     # 4. Project leaf DA quantities to single cells
     inv_ln2 = 1.0 / np.log(2.0)
     leaf_lfc2 = da_res["leaf_beta_eb"] * inv_ln2
-    leaf_score = da_res["obs_max_abs"] / np.log(10.0)
+    leaf_neglog10_p = da_res["obs_max_abs"] / np.log(10.0)
+    leaf_eb_vec2 = da_res["leaf_beta_eb_vec"] * inv_ln2
+    r_q_eb = leaf_eb_vec2.shape[1]
 
-    proj_mat = np.column_stack([leaf_lfc2, leaf_score, da_res["leaf_lfdr"]])
+    proj_mat = np.column_stack([leaf_lfc2, leaf_neglog10_p, da_res["leaf_lfdr"], leaf_eb_vec2])
     cell_proj = project_leaf_values_streaming(Z_work, qm, proj_mat, device=device)
     da_lfc = cell_proj[:, 0]
-    da_score = cell_proj[:, 1]
+    da_neglog10_p = cell_proj[:, 1]
     da_fdr = np.clip(np.maximum(cell_proj[:, 2], da_res["leaf_fdr"][qm.cell_leaf_hard]), 0.0, 1.0)
     da_sig = da_fdr <= alpha
+    if r_q_eb == 1:
+        da_score = np.abs(da_lfc)
+    elif r_q_eb > 1:
+        da_score = np.linalg.norm(cell_proj[:, 3 : 3 + r_q_eb], axis=1)
+    else:
+        da_score = np.zeros(N, dtype=np.float64)
 
     # 5. Optional streamed sparse intrinsic transcriptional state-shift testing
     intr_res: IntrinsicShiftResult | None = None
+    intrinsic_skipped_nc = False
+    intrinsic_skipped_reason: str | None = None
     if test_intrinsic and X_expr is not None:
+        _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
+        if _is_nc and not allow_non_count:
+            warnings.warn(
+                f"Intrinsic state-shift testing skipped because {_nc_reason}. "
+                "Pass raw integer UMI counts (or layer='counts'), or set allow_non_count=True to run anyway.",
+                UserWarning,
+                stacklevel=2,
+            )
+            intrinsic_skipped_nc = True
+            intrinsic_skipped_reason = _nc_reason
+    if test_intrinsic and X_expr is not None and not intrinsic_skipped_nc:
         intr_res = test_intrinsic_state_shift(
             Z_work, X_expr, qm, X, target_cols, batch_strata, target_is_cat,
             alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm, expression_source=expression_source,
@@ -473,6 +551,9 @@ def fit_arrays(
         n_draws_capped=bool(da_res["n_draws_capped"]),
         reference_weight_share=float(da_res["reference_weight_share"]),
         alt_reference_lfc_shift=da_res["alt_reference_lfc_shift"],
+        da_neglog10_p=da_neglog10_p,
+        intrinsic_skipped_non_count=intrinsic_skipped_nc,
+        intrinsic_skipped_reason=intrinsic_skipped_reason,
     )
 
 
@@ -491,6 +572,7 @@ def fit(
     device: str = "auto",
     block_key: str | None = None,
     exposure_norm: str = "auto",
+    allow_non_count: bool = False,
     copy: bool = False,
 ) -> FulcrumResult:
     """
@@ -559,15 +641,23 @@ def fit(
             expr_source = "X"
             if exposure_norm == "auto" and "log1p" in adata.uns:
                 eff_exposure_norm = "none"
-                warnings.warn(
-                    "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
-                    "fixed-point exposure normalization. Intrinsic state-shift calls on logged "
-                    "inputs remain confounded by sequencing depth; pass layer='counts' if it "
-                    "holds unlogged raw counts (or include sample-level log_depth in design). "
-                    "Pass exposure_norm='median_ratio' to force scaling if adata.uns['log1p'] is stale.",
-                    UserWarning,
-                    stacklevel=2,
-                )
+                if not allow_non_count:
+                    warnings.warn(
+                        "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
+                        "intrinsic state-shift testing on log-transformed input. Pass layer='counts' "
+                        "with raw integer counts, exposure_norm='median_ratio' if adata.uns['log1p'] is stale "
+                        "on integer counts, or allow_non_count=True to run anyway.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    X_expr = None
+                else:
+                    warnings.warn(
+                        "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
+                        "fixed-point exposure normalization (allow_non_count=True).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
     res = fit_arrays(
         Z=Z,
@@ -586,6 +676,7 @@ def fit(
         sample_blocks=sample_blocks,
         exposure_norm=eff_exposure_norm,
         expression_source=expr_source,
+        allow_non_count=allow_non_count,
     )
 
     # Write results cleanly into adata.obs and adata.uns when not backed read-only
@@ -593,6 +684,8 @@ def fit(
         adata.obs["fulcrum_da_lfc"] = res.da_lfc
         adata.obs["fulcrum_da_fdr"] = res.da_fdr
         adata.obs["fulcrum_da_score"] = res.da_score
+        if res.da_neglog10_p is not None:
+            adata.obs["fulcrum_da_neglog10_p"] = res.da_neglog10_p
         adata.obs["fulcrum_da_sig"] = res.da_sig
         adata.obs["fulcrum_birth_index"] = res.birth_index
         adata.obs["fulcrum_normal_disp"] = res.normal_disp
@@ -619,6 +712,8 @@ def fit(
             "mc_se_lfdr": res.mc_se_lfdr,
             "n_draws_capped": res.n_draws_capped,
             "reference_weight_share": res.reference_weight_share,
+            "intrinsic_skipped_non_count": res.intrinsic_skipped_non_count,
+            "intrinsic_skipped_reason": res.intrinsic_skipped_reason,
             "alt_reference_lfc_shift": res.alt_reference_lfc_shift,
             "leaf_table": res.leaf_table,
         }
@@ -628,4 +723,10 @@ def fit(
             adata.uns["fulcrum"]["state_n_draws_capped"] = res.intrinsic.n_draws_capped
             adata.uns["fulcrum"]["expression_source"] = res.intrinsic.expression_source
             adata.uns["fulcrum"]["exposure_norm_applied"] = res.intrinsic.exposure_norm_applied
+    if test_intrinsic and adata.X is not None and layer is None and exposure_norm == "auto" and "log1p" in adata.uns and not allow_non_count:
+        res.intrinsic_skipped_non_count = True
+        res.intrinsic_skipped_reason = "adata.uns['log1p'] is present with layer=None"
+        if not getattr(adata, "isbacked", False) and "fulcrum" in adata.uns:
+            adata.uns["fulcrum"]["intrinsic_skipped_non_count"] = True
+            adata.uns["fulcrum"]["intrinsic_skipped_reason"] = res.intrinsic_skipped_reason
     return res
