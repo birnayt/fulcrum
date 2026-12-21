@@ -2,11 +2,12 @@
 from __future__ import annotations
 import itertools
 import math
+import warnings
 import numpy as np
 import scipy.sparse as sp
-from scipy.stats import t as student_t, f as f_dist
-from .glmm import NullOnlyFit, laplace_score_newton, smyth_eb_shrink
-from .gauge import stage2_asymmetric_eb_gauge_batch, _cauchy_mode_batch, _multivariate_cauchy_mode_batch
+from scipy.stats import t as student_t, f as f_dist, norm
+from .glmm import NullOnlyFit, laplace_score_newton, smyth_eb_shrink, smyth_eb_shrink_batch
+from .gauge import stage2_asymmetric_eb_gauge_batch, _cauchy_mode_batch, _multivariate_cauchy_mode_batch, assess_gauge_ambiguity
 
 
 def _encode_target_rows(x_target: np.ndarray) -> np.ndarray:
@@ -62,31 +63,62 @@ def _block_permutation_plan(
         if batch_strata is None:
             return "none", [], blk_inv
         keys = [(int(blk_inv[d]), int(batch_strata[d])) for d in range(D)]
-        ka = np.empty(D, dtype=object); ka[:] = keys
+        ka = np.empty(D, dtype=object)
+        ka[:] = keys
         _, g_inv = np.unique(ka, return_inverse=True)
         groups = [np.where(g_inv == g)[0] for g in range(int(g_inv.max()) + 1)]
         return "within_block", groups, blk_inv
 
 
-def count_exact_permutations(
+def exact_permutation_space_info(
     x_target: np.ndarray,
     batch_strata: np.ndarray | None,
     target_is_categorical: bool,
     sample_blocks: np.ndarray | None = None,
-) -> int:
-    """Count distinct exact stratified permutations (capped at 100,000); respects sample_blocks."""
+) -> dict:
+    """
+    Exact combinatorial characterization of the stratified randomization group for x_target.
+    Returns exact arbitrary-precision counts:
+      - b_exact: total distinct labeled permutations in the stratified group (0 if non-discrete/unstratifiable)
+      - neg_symmetric: True iff 1-DoF global negation (2*mean(u) - u) preserves the multiset in every stratum
+      - b_orbit: exact number of distinct two-sided equivalence classes (b_exact // 2 if neg_symmetric else b_exact)
+      - b_nontrivial: exact number of non-trivial null orbits excluding the observed orbit (max(b_orbit - 1, 0))
+      - p_min_attainable: exact combinatorial minimum attainable permutation p-value (1 / b_orbit if discrete else 0.0)
+    """
+    arr = np.asarray(x_target, dtype=np.float64)
+    is_1d = arr.ndim == 1 or (arr.ndim == 2 and arr.shape[1] == 1)
+    X2 = arr[:, None] if arr.ndim == 1 else arr
     if not target_is_categorical or batch_strata is None:
-        return 0
+        return {
+            "b_exact": 0,
+            "neg_symmetric": False,
+            "b_orbit": 0,
+            "b_nontrivial": 0,
+            "p_min_attainable": 0.0,
+            "mode": "none",
+            "groups": [],
+            "blk_inv": np.arange(X2.shape[0], dtype=np.int64),
+        }
     mode, groups, blk_inv = _block_permutation_plan(x_target, batch_strata, sample_blocks)
     if mode == "none" or len(groups) == 0:
-        return 0
-    t_codes = _encode_target_rows(x_target)
+        return {
+            "b_exact": 0,
+            "neg_symmetric": False,
+            "b_orbit": 0,
+            "b_nontrivial": 0,
+            "p_min_attainable": 0.0,
+            "mode": mode,
+            "groups": groups,
+            "blk_inv": blk_inv,
+        }
     if mode == "between_block":
         n_blks = int(blk_inv.max()) + 1
-        unit_codes = np.array([int(t_codes[np.where(blk_inv == g)[0][0]]) for g in range(n_blks)], dtype=np.int64)
+        blk_first = np.array([np.where(blk_inv == g)[0][0] for g in range(n_blks)], dtype=np.int64)
+        U_base = X2[blk_first]
     else:
-        unit_codes = t_codes
+        U_base = X2
 
+    unit_codes = _encode_target_rows(U_base)
     total = 1
     for grp in groups:
         xs = unit_codes[grp]
@@ -98,9 +130,46 @@ def count_exact_permutations(
         for c in counts:
             den *= math.factorial(int(c))
         total *= num // den
-        if total > 100000:
-            return 100000
-    return total
+
+    neg_sym = False
+    if is_1d and total >= 2:
+        u1 = U_base[:, 0]
+        if len(np.unique(np.round(u1, 6))) >= 2:
+            m_u = float(np.mean(u1))
+            neg_sym = True
+            for grp in groups:
+                g_orig = np.sort(np.round(u1[grp], 6))
+                g_neg = np.sort(np.round(2.0 * m_u - u1[grp], 6))
+                if not np.array_equal(g_orig, g_neg):
+                    neg_sym = False
+                    break
+
+    b_orbit = (total // 2) if neg_sym else total
+    b_nontrivial = max(b_orbit - 1, 0)
+    p_min = 1.0 / float(b_orbit) if b_orbit > 0 else 0.0
+    return {
+        "b_exact": int(total),
+        "neg_symmetric": bool(neg_sym),
+        "b_orbit": int(b_orbit),
+        "b_nontrivial": int(b_nontrivial),
+        "p_min_attainable": float(p_min),
+        "mode": mode,
+        "groups": groups,
+        "blk_inv": blk_inv,
+    }
+
+
+def count_exact_permutations(
+    x_target: np.ndarray,
+    batch_strata: np.ndarray | None,
+    target_is_categorical: bool,
+    sample_blocks: np.ndarray | None = None,
+) -> int:
+    """Count distinct exact stratified permutations (respects sample_blocks)."""
+    info = exact_permutation_space_info(
+        x_target, batch_strata, target_is_categorical, sample_blocks=sample_blocks
+    )
+    return int(info["b_exact"])
 
 
 def _unique_multiset_perms(vals_codes: np.ndarray):
@@ -137,6 +206,121 @@ def _unique_multiset_perms(vals_codes: np.ndarray):
     yield from _rec(0)
 
 
+class StratifiedPermutationStream:
+    """
+    Exact sequential stream of distinct non-trivial stratified permutation orbits.
+    Deduplicates symmetric 1-DoF sign-flip pairs {x, -x} into single canonical orbits and
+    transitions seamlessly to deterministic exact exhaustion whenever cumulative draws cover
+    the finite permutation space (zero arbitrary enum_cap).
+    """
+
+    def __init__(
+        self,
+        x_target: np.ndarray,
+        batch_strata: np.ndarray,
+        rng: np.random.Generator,
+        sample_blocks: np.ndarray | None = None,
+    ):
+        arr = np.asarray(x_target, dtype=np.float64)
+        self.is_1d = arr.ndim == 1
+        X2 = arr[:, None] if self.is_1d else arr
+        self.D, self.q = X2.shape
+        self.rng = rng
+        info = exact_permutation_space_info(x_target, batch_strata, True, sample_blocks=sample_blocks)
+        self.info = info
+        self.mode = info["mode"]
+        self.groups = info["groups"]
+        self.blk_inv = info["blk_inv"]
+        self.neg_symmetric = bool(info["neg_symmetric"])
+        self.b_nontrivial = int(info["b_nontrivial"])
+
+        if self.mode == "between_block":
+            n_blks = int(self.blk_inv.max()) + 1
+            blk_first = np.array([np.where(self.blk_inv == g)[0][0] for g in range(n_blks)], dtype=np.int64)
+            self.U_base = X2[blk_first].copy()
+        else:
+            self.U_base = X2.copy()
+
+        self.mean_u = float(np.mean(self.U_base[:, 0])) if self.neg_symmetric else 0.0
+        self.seen: set[tuple] = {self._canon_key(self.U_base)}
+        self.n_emitted = 0
+        self.exact_complete = self.b_nontrivial <= 0
+
+    def _canon_key(self, U_arr: np.ndarray) -> tuple:
+        if self.neg_symmetric:
+            u = U_arr[:, 0]
+            k1 = tuple(np.round(u, 6).tolist())
+            k2 = tuple(np.round(2.0 * self.mean_u - u, 6).tolist())
+            return k1 if k1 <= k2 else k2
+        return tuple(np.round(U_arr.ravel(), 6).tolist())
+
+    def _enumerate_remaining(self) -> np.ndarray:
+        t_codes = _encode_target_rows(self.U_base)
+        code_to_row: dict[int, np.ndarray] = {}
+        for idx_u, cd in enumerate(t_codes):
+            icd = int(cd)
+            if icd not in code_to_row:
+                code_to_row[icd] = self.U_base[idx_u].copy()
+        per_grp_lists = [list(_unique_multiset_perms(t_codes[grp])) for grp in self.groups]
+        plist: list[np.ndarray] = []
+        for combo in itertools.product(*per_grp_lists):
+            Up = self.U_base.copy()
+            for grp, perm_codes in zip(self.groups, combo):
+                for pos_j, cd in enumerate(perm_codes):
+                    Up[grp[pos_j]] = code_to_row[cd]
+            key = self._canon_key(Up)
+            if key not in self.seen:
+                self.seen.add(key)
+                Xp_draw = Up[self.blk_inv] if self.mode == "between_block" else Up
+                plist.append(Xp_draw[:, 0] if self.is_1d else Xp_draw)
+        self.n_emitted += len(plist)
+        self.exact_complete = True
+        if len(plist) == 0:
+            shape = (0, self.D) if self.is_1d else (0, self.D, self.q)
+            return np.empty(shape, dtype=np.float64)
+        return np.stack(plist, axis=0)
+
+    def draw_batch(self, n_want: int) -> tuple[np.ndarray, bool]:
+        """Draw up to n_want new distinct non-trivial orbits; returns (draws, exact_complete)."""
+        if self.exact_complete or n_want <= 0 or self.mode == "none" or len(self.groups) == 0:
+            self.exact_complete = True
+            shape = (0, self.D) if self.is_1d else (0, self.D, self.q)
+            return np.empty(shape, dtype=np.float64), True
+
+        if self.n_emitted + n_want > (self.b_nontrivial // 2):
+            return self._enumerate_remaining(), True
+
+        plist: list[np.ndarray] = []
+        max_tries = max(n_want * 25, 2000)
+        for _ in range(max_tries):
+            Up = self.U_base.copy()
+            for grp in self.groups:
+                if len(grp) > 1:
+                    Up[grp] = self.U_base[self.rng.permutation(grp)]
+            key = self._canon_key(Up)
+            if key not in self.seen:
+                self.seen.add(key)
+                Xp_draw = Up[self.blk_inv] if self.mode == "between_block" else Up
+                plist.append(Xp_draw[:, 0] if self.is_1d else Xp_draw)
+                if len(plist) >= n_want:
+                    break
+        self.n_emitted += len(plist)
+        if self.n_emitted >= self.b_nontrivial:
+            self.exact_complete = True
+        elif len(plist) < n_want:
+            # Rejection sampling saturated a small finite space; finish exact deterministic enumeration
+            rem = self._enumerate_remaining()
+            if len(plist) == 0:
+                return rem, True
+            if rem.shape[0] > 0:
+                return np.concatenate([np.stack(plist, axis=0), rem], axis=0), True
+            return np.stack(plist, axis=0), True
+        if len(plist) == 0:
+            shape = (0, self.D) if self.is_1d else (0, self.D, self.q)
+            return np.empty(shape, dtype=np.float64), self.exact_complete
+        return np.stack(plist, axis=0), self.exact_complete
+
+
 def generate_stratified_permutations(
     x_target: np.ndarray,
     batch_strata: np.ndarray,
@@ -146,76 +330,13 @@ def generate_stratified_permutations(
     exact_enum_cap: int = 0,
 ) -> np.ndarray:
     """
-    Generate distinct non-trivial stratified permutations of x_target (1D or 2D).
-    When the complete stratified permutation space has size <= exact_enum_cap, enumerates every
-    distinct non-trivial permutation deterministically (zero Monte Carlo variance across seeds).
+    Generate distinct non-trivial stratified permutation orbits of x_target (1D or 2D).
+    Enumerates the full orbit space deterministically whenever b_nontrivial <= max(B_target, exact_enum_cap).
     """
-    arr = np.asarray(x_target, dtype=np.float64)
-    is_1d = arr.ndim == 1
-    X2 = arr[:, None] if is_1d else arr
-    D, q = X2.shape
-    mode, groups, blk_inv = _block_permutation_plan(x_target, batch_strata, sample_blocks)
-
-    if mode == "between_block":
-        n_blks = int(blk_inv.max()) + 1
-        blk_first = np.array([np.where(blk_inv == g)[0][0] for g in range(n_blks)], dtype=np.int64)
-        U_base = X2[blk_first]  # (n_blks, q)
-    else:
-        U_base = X2
-
-    obs_key = tuple(np.round(U_base.ravel(), 6).tolist())
-    seen: set[tuple] = {obs_key}
-    if is_1d:
-        # Also exclude exact global negation for 1-DoF symmetric binary contrasts
-        c_u = U_base[:, 0] - np.mean(U_base[:, 0])
-        seen.add(tuple(np.round((-c_u + np.mean(U_base[:, 0])).ravel(), 6).tolist()))
-
-    if exact_enum_cap > 0 and mode != "none" and len(groups) > 0:
-        b_exact = count_exact_permutations(x_target, batch_strata, True, sample_blocks=sample_blocks)
-        if 0 < b_exact <= exact_enum_cap:
-            t_codes = _encode_target_rows(U_base)
-            code_to_row: dict[int, np.ndarray] = {}
-            for idx_u, cd in enumerate(t_codes):
-                icd = int(cd)
-                if icd not in code_to_row:
-                    code_to_row[icd] = U_base[idx_u].copy()
-            per_grp_lists = [list(_unique_multiset_perms(t_codes[grp])) for grp in groups]
-            plist_ex: list[np.ndarray] = []
-            for combo in itertools.product(*per_grp_lists):
-                Up = U_base.copy()
-                for grp, perm_codes in zip(groups, combo):
-                    for pos_j, cd in enumerate(perm_codes):
-                        Up[grp[pos_j]] = code_to_row[cd]
-                key = tuple(np.round(Up.ravel(), 6).tolist())
-                if key not in seen:
-                    seen.add(key)
-                    Xp_draw = Up[blk_inv] if mode == "between_block" else Up
-                    plist_ex.append(Xp_draw[:, 0] if is_1d else Xp_draw)
-            if len(plist_ex) > 0:
-                return np.stack(plist_ex, axis=0)
-
-    plist: list[np.ndarray] = []
-    for _ in range(max(B_target * 25, 2000)):
-        Up = U_base.copy()
-        for grp in groups:
-            if len(grp) > 1:
-                Up[grp] = U_base[rng.permutation(grp)]
-        key = tuple(np.round(Up.ravel(), 6).tolist())
-        if key not in seen:
-            seen.add(key)
-            Xp_draw = Up[blk_inv] if mode == "between_block" else Up
-            plist.append(Xp_draw[:, 0] if is_1d else Xp_draw)
-            if len(plist) >= B_target:
-                break
-    if len(plist) == 0:
-        for _ in range(B_target):
-            Up = U_base.copy()
-            for grp in groups:
-                if len(grp) > 1:
-                    Up[grp] = U_base[rng.permutation(grp)]
-            Xp_draw = Up[blk_inv] if mode == "between_block" else Up
-            plist.append(Xp_draw[:, 0] if is_1d else Xp_draw)
-    return np.stack(plist, axis=0)
+    stream = StratifiedPermutationStream(x_target, batch_strata, rng, sample_blocks=sample_blocks)
+    n_req = max(int(B_target), int(exact_enum_cap)) if (exact_enum_cap > 0 and stream.b_nontrivial <= exact_enum_cap) else int(B_target)
+    draws, _ = stream.draw_batch(n_req)
+    return draws
 
 
 def weighted_bh_qvals(pvals: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
@@ -314,6 +435,215 @@ def _empirical_pvals_pooled(obs_vals: np.ndarray, null_mat: np.ndarray) -> np.nd
     return np.clip(p, 0.0, 1.0)
 
 
+def _wilson_score_interval(p_hat: np.ndarray, n_eff: np.ndarray, z: float) -> tuple[np.ndarray, np.ndarray]:
+    """Exact Wilson (1927) binomial score confidence interval (valid at both K=0 and K>0)."""
+    z2 = z * z
+    n_s = np.maximum(n_eff, 1e-12)
+    denom = 1.0 + z2 / n_s
+    center = (p_hat + 0.5 * z2 / n_s) / denom
+    rad = (z / denom) * np.sqrt(np.maximum(p_hat * (1.0 - p_hat) / n_s + 0.25 * z2 / (n_s * n_s), 0.0))
+    return np.clip(center - rad, 0.0, 1.0), np.clip(center + rad, 0.0, 1.0)
+
+
+def _initial_batch_size(alpha: float, n_groups: int = 16, delta_mc: float = 0.01) -> int:
+    """
+    Derived initial batch size from the Wilson zero-exceedance resolution bound at stage 1:
+    smallest power-of-2 >= ceil(z_1^2 / alpha) and >= 4 * n_groups (256 at alpha=0.05).
+    """
+    delta_1 = (6.0 / (math.pi * math.pi)) * delta_mc
+    z_1 = float(norm.isf(0.5 * delta_1))
+    raw = int(math.ceil((z_1 * z_1) / max(float(alpha), 1e-6)))
+    target = max(raw, 4 * int(n_groups))
+    p2 = 1
+    while p2 < target:
+        p2 <<= 1
+    return p2
+
+
+class SequentialCalibrationTracker:
+    """
+    Exact O(G * M)-memory online sequential calibration tracker for pooled empirical p-values.
+    Maintains bit-for-bit exact Phipson-Smyth pooled exceedances plus Kish within-draw design effect,
+    exact finite-population correction, monotone Wilson-BH envelopes, and balanced G-group
+    delete-1 jackknife standard errors for BH q-values and Grenander local FDR.
+    """
+
+    def __init__(
+        self,
+        obs_vals: np.ndarray,
+        p_min_attainable: float = 0.0,
+        b_nontrivial: int = 0,
+        n_groups: int = 16,
+        delta_mc: float = 0.01,
+    ):
+        self.obs = np.asarray(obs_vals, dtype=np.float64)
+        self.M = len(self.obs)
+        self.ord_m = np.argsort(self.obs, kind="mergesort")
+        self.obs_s = self.obs[self.ord_m]
+        self.p_min = float(p_min_attainable)
+        self.b_nontrivial = int(b_nontrivial)
+        self.G = int(n_groups)
+        self.delta_mc = float(delta_mc)
+        self.B_done = 0
+        self.N_pool = 0
+        self.K_tot = np.zeros(self.M, dtype=np.int64)
+        self.sum_Y = np.zeros(self.M, dtype=np.float64)
+        self.sum_Y2 = np.zeros(self.M, dtype=np.float64)
+        self.K_grp = np.zeros((self.G, self.M), dtype=np.int64)
+        self.N_grp = np.zeros(self.G, dtype=np.int64)
+        self.last_mc_se_q = 0.0
+        self.last_mc_se_lfdr = 0.0
+
+    def update(self, null_blk: np.ndarray) -> None:
+        """Ingest a (nb, M_cols) block of null statistics (NaN entries skipped cleanly)."""
+        arr = np.asarray(null_blk, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        nb = arr.shape[0]
+        M = self.M
+        if nb == 0 or M == 0:
+            return
+        obs_s = self.obs_s
+        ord_m = self.ord_m
+        for bi in range(nb):
+            row = arr[bi]
+            fin = row[~np.isnan(row)]
+            mb = len(fin)
+            if mb == 0:
+                continue
+            idx = np.searchsorted(obs_s, fin + 1e-12, side="right")
+            bc = np.bincount(idx, minlength=M + 1)
+            exc_s = np.cumsum(bc[1:][::-1])[::-1]
+            exc = np.empty(M, dtype=np.int64)
+            exc[ord_m] = exc_s
+            g = self.B_done % self.G
+            self.B_done += 1
+            self.N_pool += mb
+            self.K_tot += exc
+            Y = exc.astype(np.float64) / float(mb)
+            self.sum_Y += Y
+            self.sum_Y2 += Y * Y
+            self.K_grp[g] += exc
+            self.N_grp[g] += mb
+
+    def estimates(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return exact (leaf_pval, leaf_fdr, leaf_lfdr) with combinatorial randomization floor."""
+        if self.M == 0:
+            empty = np.array([], dtype=np.float64)
+            return empty, empty, empty
+        if self.N_pool == 0:
+            ones = np.ones(self.M, dtype=np.float64)
+            return ones, ones.copy(), ones.copy()
+        p = np.clip((1.0 + self.K_tot.astype(np.float64)) / (1.0 + float(self.N_pool)), 0.0, 1.0)
+        q = np.maximum(weighted_bh_qvals(p), self.p_min)
+        lf = np.maximum(grenander_lfdr(p), q)
+        return p, q, lf
+
+    def _wilson_se_vectors(
+        self,
+        z: float,
+        fpc: float,
+        p: np.ndarray,
+        q: np.ndarray,
+        lf: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute exact monotone Wilson BH bounds (qL, qU) and smooth SE vectors (se_q_w, se_lf_w)."""
+        y_bar = self.sum_Y / float(max(self.B_done, 1))
+        v_emp = np.maximum((self.sum_Y2 - float(self.B_done) * y_bar * y_bar) / float(max(self.B_done - 1, 1)), 0.0)
+        M_bar = float(self.N_pool) / float(max(self.B_done, 1))
+        v_ind = y_bar * (1.0 - y_bar) / max(M_bar, 1.0)
+        mask_d = (self.K_tot >= 5) & (v_ind > 1e-12)
+        deff_raw = np.where(mask_d, v_emp / np.maximum(v_ind, 1e-30), np.nan)
+        deff_coh = max(1.0, float(np.nanmedian(deff_raw))) if np.any(mask_d) else 1.0
+        deff_m = np.clip(np.where(mask_d, deff_raw, deff_coh), 1.0, max(M_bar, 1.0))
+        n_eff = float(self.N_pool) / np.maximum(deff_m * fpc, 1e-12)
+        pL, pU = _wilson_score_interval(p, n_eff, z)
+        qL = np.maximum(weighted_bh_qvals(pL), self.p_min)
+        qU = np.maximum(weighted_bh_qvals(pU), self.p_min)
+        se_q_w = 0.5 * (qU - qL) / max(z, 1e-12)
+        se_lf_w = np.minimum(se_q_w * (lf / np.maximum(q, 1e-12)), 1.0)
+        return qL, qU, se_q_w, se_lf_w
+
+    def achieved_mc_se(self, exact_complete: bool = False, check_lfdr: bool = True) -> tuple[float, float]:
+        """Return achieved worst-case Monte Carlo SE (mc_se_q, mc_se_lfdr); exactly (0.0, 0.0) on exact exhaustion."""
+        if exact_complete or self.N_pool == 0 or self.M == 0 or self.B_done == 0:
+            self.last_mc_se_q = 0.0
+            self.last_mc_se_lfdr = 0.0
+            return 0.0, 0.0
+        fpc = max(1.0 - float(self.B_done) / float(self.b_nontrivial), 0.0) if self.b_nontrivial > 0 else 1.0
+        if fpc <= 0.0:
+            self.last_mc_se_q = 0.0
+            self.last_mc_se_lfdr = 0.0
+            return 0.0, 0.0
+        p, q, lf = self.estimates()
+        _, _, se_q_w, se_lf_w = self._wilson_se_vectors(1.0, fpc, p, q, lf)
+        self.last_mc_se_q = float(np.max(se_q_w))
+        self.last_mc_se_lfdr = float(np.max(se_lf_w))
+        return self.last_mc_se_q, self.last_mc_se_lfdr
+
+    def is_settled(
+        self,
+        stage_k: int,
+        alpha: float,
+        mc_tol: float,
+        exact_complete: bool = False,
+        leaf_masses: np.ndarray | None = None,
+    ) -> bool:
+        """
+        Return True iff the unsettled leaf mass whose BH q-value is not certified separated from
+        alpha beyond anytime-valid Wilson + jackknife Monte Carlo bounds (or within Monte Carlo
+        standard error <= mc_tol) is <= mc_tol, or exact enumeration completed.
+        """
+        if exact_complete or self.N_pool == 0 or self.M == 0:
+            self.last_mc_se_q = 0.0
+            self.last_mc_se_lfdr = 0.0
+            return True
+        fpc = max(1.0 - float(self.B_done) / float(self.b_nontrivial), 0.0) if self.b_nontrivial > 0 else 1.0
+        if fpc <= 0.0:
+            self.last_mc_se_q = 0.0
+            self.last_mc_se_lfdr = 0.0
+            return True
+        if self.p_min > alpha:
+            self.achieved_mc_se(exact_complete=False)
+            return True
+        if self.B_done < self.G:
+            return False
+
+        p, q, lf = self.estimates()
+        delta_k = (6.0 / (math.pi * math.pi * float(stage_k * stage_k))) * self.delta_mc
+        z_k = float(norm.isf(0.5 * delta_k))
+        qL, qU, se_q_w, se_lf_w = self._wilson_se_vectors(z_k, fpc, p, q, lf)
+        self.last_mc_se_q = float(np.max(se_q_w))
+        self.last_mc_se_lfdr = float(np.max(se_lf_w))
+
+        q_jk = np.empty((self.G, self.M), dtype=np.float64)
+        for g in range(self.G):
+            n_g = self.N_pool - int(self.N_grp[g])
+            p_g = np.clip((1.0 + (self.K_tot - self.K_grp[g]).astype(np.float64)) / (1.0 + float(max(n_g, 1))), 0.0, 1.0)
+            q_g = np.maximum(weighted_bh_qvals(p_g), self.p_min)
+            q_jk[g] = q_g
+
+        fac = fpc * float(self.G - 1) / float(self.G)
+        se_q = np.sqrt(np.maximum(fac * np.sum((q_jk - np.mean(q_jk, axis=0, keepdims=True)) ** 2, axis=0), 0.0))
+        w_m = None
+        if leaf_masses is not None:
+            wm = np.asarray(leaf_masses, dtype=np.float64)
+            ws = float(np.sum(wm))
+            if ws > 1e-30:
+                w_m = wm / ws
+
+        q_sep = ((qU <= alpha) | (qL > alpha)) & (np.abs(q - alpha) > z_k * se_q)
+        q_prec = (se_q_w <= mc_tol) & (se_q <= mc_tol)
+        q_settled = q_sep | q_prec
+        if w_m is not None:
+            if float(np.sum(w_m[~q_settled])) > mc_tol:
+                return False
+        elif not bool(np.all(q_settled)):
+            return False
+
+        return True
+
+
 def correlated_sure_witness_batch(
     beta_mat: np.ndarray,      # (B, M)
     se_mat: np.ndarray,        # (B, M)
@@ -321,11 +651,15 @@ def correlated_sure_witness_batch(
     eigvals_L: np.ndarray,     # (M,)
     eigvecs_L: np.ndarray,     # (M, M)
     tau_cap: float,
+    leaf_degrees: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Correlated-Noise SURE Spectral Witness across a block of B draws simultaneously.
-    Preserves EB dispersion scaling under spatial smoothing:
-      se_s = se_eb * sqrt(var_sandwich_smoothed / var_sandwich_raw).
+    When leaf_degrees D is provided, uses the exact row-stochastic random-walk Markov resolvent
+      H_rw(lam) = D^{-1/2} V (I + lam Lambda)^{-1} V^T D^{1/2},
+    preserving constant vectors identically (H_rw @ 1 = 1), evaluating the exact non-commuting
+    SURE divergence tr(D_se^{-2} H_rw Sigma), and updating the smoothed sandwich covariance
+    diag(H_rw Sigma H_rw^T) consistently while preserving EB dispersion scaling.
     """
     B, M = beta_mat.shape
     if M <= 2 or tau_cap <= 1e-6:
@@ -340,20 +674,32 @@ def correlated_sure_witness_batch(
     lam_min = min(0.05 / float(np.max(pos_mu)), 0.1 * tau_cap)
     lam_grid = np.concatenate([[0.0], np.geomspace(max(lam_min, 1e-4), max(tau_cap, 2e-4), 15)])
 
-    beta_u = beta_mat @ eigvecs_L
+    use_rw = leaf_degrees is not None
     inv_se2 = 1.0 / np.maximum(se_mat * se_mat, 1e-12)
-    Psi_u = np.einsum("bdm,mk->bdk", Psi_mat, eigvecs_L, optimize=True)
-    # Exact non-commuting trace tr(D_se^{-2} H_lam Sigma) = sum_k h_k * sum_d (Psi D_se^{-2} V)_{dk} (Psi V)_{dk}
-    Psi_w2u = np.einsum("bdm,mk->bdk", Psi_mat * inv_se2[:, None, :], eigvecs_L, optimize=True)
+    n_u = Psi_mat.shape[1]
+    if use_rw:
+        sd = np.sqrt(np.maximum(np.asarray(leaf_degrees, dtype=np.float64), 1e-30))
+        isd = 1.0 / sd
+        beta_u = (beta_mat * sd[None, :]) @ eigvecs_L
+        Psi_u = ((Psi_mat * sd[None, None, :]).reshape(B * n_u, M) @ eigvecs_L).reshape(B, n_u, M)
+        Psi_w2u = ((Psi_mat * (inv_se2 * isd[None, :])[:, None, :]).reshape(B * n_u, M) @ eigvecs_L).reshape(B, n_u, M)
+    else:
+        sd = isd = None
+        beta_u = beta_mat @ eigvecs_L
+        Psi_u = (Psi_mat.reshape(B * n_u, M) @ eigvecs_L).reshape(B, n_u, M)
+        Psi_w2u = ((Psi_mat * inv_se2[:, None, :]).reshape(B * n_u, M) @ eigvecs_L).reshape(B, n_u, M)
     cross_ev = np.sum(Psi_w2u * Psi_u, axis=1)  # (B, M)
 
     best_sure = np.full(B, np.inf, dtype=np.float64)
     best_lam = np.zeros(B, dtype=np.float64)
     best_beta = beta_mat.copy()
 
+    eigvecs_T = np.ascontiguousarray(eigvecs_L.T)
     for lam in lam_grid:
         h_ev = 1.0 / (1.0 + lam * eigvals_L)
-        b_s = (beta_u * h_ev[None, :]) @ eigvecs_L.T
+        b_s = (beta_u * h_ev[None, :]) @ eigvecs_T
+        if use_rw:
+            b_s = b_s * isd[None, :]
         diff = b_s - beta_mat
         rss = np.sum((diff * diff) * inv_se2, axis=1)
         cov_tr = cross_ev @ h_ev
@@ -370,7 +716,10 @@ def correlated_sure_witness_batch(
     if np.any(nz_lam):
         var_raw = np.maximum(np.sum(Psi_mat[nz_lam] * Psi_mat[nz_lam], axis=1), 1e-12)
         h_best = 1.0 / (1.0 + best_lam[nz_lam, None] * eigvals_L[None, :])  # (Bn, M)
-        Psi_s = np.einsum("bdk,mk->bdm", Psi_u[nz_lam] * h_best[:, None, :], eigvecs_L, optimize=True)
+        Bn = int(np.sum(nz_lam))
+        Psi_s = ((Psi_u[nz_lam] * h_best[:, None, :]).reshape(Bn * n_u, M) @ eigvecs_T).reshape(Bn, n_u, M)
+        if use_rw:
+            Psi_s = Psi_s * isd[None, None, :]
         var_s = np.sum(Psi_s * Psi_s, axis=1)
         ratio = np.sqrt(np.maximum(var_s, 1e-12) / var_raw)
         best_se[nz_lam] = se_mat[nz_lam] * ratio
@@ -420,10 +769,28 @@ def _bell_mccaffrey_df_wls_1dof(
     X0_pairs: np.ndarray | None = None,
 ) -> np.ndarray:
     """Exact Bell-McCaffrey (2002) Satterthwaite df_BM = tr(G)^2 / tr(G^2) for unblocked 1-DoF HC2."""
-    Bb, _, M = w_hc.shape
+    Bb, D, M = w_hc.shape
+    P0 = X0.shape[1]
     d_val = w_hc * inv_1mh
     h_raw = np.clip(h0_raw[None, :, :] + w_hc, 0.0, 1.0)
     tr_g = np.sum(d_val * (1.0 - h_raw), axis=1)  # (Bb, M)
+
+    if P0 > 0 and X0_pairs is not None:
+        # Batched BLAS path (mathematically identical to per-draw loop, 4x faster on large D, M)
+        wd = W0[None, :, :] * d_val  # (Bb, D, M)
+        wd_t = np.ascontiguousarray(wd.transpose(0, 2, 1)).reshape(Bb * M, D)
+        C0 = (wd_t @ X0_pairs).reshape(Bb, M, P0, P0)
+        KC0 = np.matmul(X0W0X0_inv[None, :, :, :], C0)
+        tr_c0 = np.sum(KC0 * np.swapaxes(KC0, 2, 3), axis=(2, 3))  # (Bb, M)
+
+        wdx_t = np.ascontiguousarray((wd * x_orth).transpose(0, 2, 1)).reshape(Bb * M, D)
+        v0 = (wdx_t @ X0).reshape(Bb, M, P0) / np.sqrt(info)[:, :, None]
+        kv0 = np.matmul(X0W0X0_inv[None, :, :, :], v0[:, :, :, None])[:, :, :, 0]
+        v0kv0 = np.sum(v0 * kv0, axis=2)
+        tu = np.sum(d_val * w_hc, axis=1) ** 2
+        tr2_g = np.sum(d_val * d_val * (1.0 - 2.0 * h_raw), axis=1) + tr_c0 + 2.0 * v0kv0 + tu
+        return np.clip((tr_g * tr_g) / np.maximum(tr2_g, 1e-30), 1.0, df_cap)
+
     df_bm = np.empty((Bb, M), dtype=np.float64)
     for bi in range(Bb):
         d_b = d_val[bi]
@@ -495,17 +862,6 @@ def _block_contrast_leverage_1dof(
 ):
     """
     Contrast-space Rayleigh-quotient block leverage in [0, 0.90] for 1-DoF cluster HC2.
-
-    For block g with contrast weight vector c_g = W_g x_{orth,g}, under working independence
-    Var(c_g^T e_g) = sigma^2 * info * w_g * (1 - h_g), where
-      h_g = (A_g^T (X0^T W0 X0)^{-1} A_g / info) / w_g + w_g,  A_g = sum_{d in g} W0_d x_{orth,d} X0_d.
-    This is the scalar contrast-specific analogue of Pustejovsky & Tipton (2018) CR2 handling
-    of absorbed fixed effects: it equals G_mat @ h_full when X0 and x are block-constant, and
-    remains bounded in [0, 1] when X0 includes block fixed effects.
-
-    Uses sparse CSR block aggregation (O(D * M * P0) instead of dense O(n_units * D * M * P0))
-    and pairwise batched matmul. When return_bm=True, also returns exact Bell-McCaffrey /
-    Pustejovsky-Tipton Satterthwaite df_BM = tr(G)^2 / tr(G^2).
     """
     Bb, _, M = x_orth.shape
     G_sp = _as_block_csr(G_mat)
@@ -566,13 +922,6 @@ def _block_contrast_leverage_omnibus(
 ):
     """
     Trace-averaged contrast-space block leverage in [0, 0.90] for q-DoF omnibus cluster HC2.
-
-    Satisfies E[u_g^T I^{-1} u_g] = sigma^2 * (q * w_g) * (1 - h_g), where
-      h_g = (tr(I^{-1} A_g^T (X0^T W0 X0)^{-1} A_g) + tr((I^{-1} S_g)^2)) / (q * w_g),
-    matching the 1-DoF Rayleigh quotient when q = 1 and remaining in [0, 1] under block fixed effects.
-
-    Uses sparse CSR block aggregation and pairwise batched matmul. When return_bm=True, also
-    returns exact Bell-McCaffrey / Pustejovsky-Tipton Satterthwaite df_BM = tr(G)^2 / tr(G^2).
     """
     Bb, _, n_q, M = Xp_orth.shape
     G_sp = _as_block_csr(G_mat)
@@ -591,7 +940,6 @@ def _block_contrast_leverage_omnibus(
             Ii_sub = Info_inv[bi, m0:m1]     # (mc, q, q)
             xp_sub = Xp_orth[bi, :, :, m0:m1]  # (D, q, mc)
             w_sub = W0[:, m0:m1]
-            # Build A_m (mc, n_units, P0, q) and S_m (mc, n_units, q, q) via sparse CSR O(D * mc)
             A_buf = np.empty((P0, n_q, n_units, mc), dtype=np.float64)
             S_buf = np.empty((n_q, n_q, n_units, mc), dtype=np.float64)
             for jq in range(n_q):
@@ -660,19 +1008,24 @@ def run_exchangeable_da_inference(
     eigvals_L: np.ndarray,
     eigvecs_L: np.ndarray,
     tau_comp: float,
-    n_draws: int = 1000,
+    n_draws: int | None = None,
     alpha: float = 0.05,
     seed: int = 0,
     sample_blocks: np.ndarray | None = None,
+    mc_tol: float | None = None,
+    max_draws: int = 32768,
+    leaf_degrees: np.ndarray | None = None,
 ) -> dict:
     """
-    Block-streamed, heteroscedasticity-robust, block-exchangeable DA calibration:
-      - Plain unweighted Benjamini-Hochberg q-values (eliminates mega-scale mass-weighted BH inflation!).
-      - MacKinnon-White HC2 + Smyth EB moderation + Welch-Satterthwaite Student-t/F tail pivot
-              (calibrates unbalanced unequal-variance DA nulls identically across permutation & bootstrap regimes!).
-      - Block-streamed over draws (O(B_blk * D * M) RAM instead of O(B * D * M) -> < 2 GB at 5k x 3k!).
-      - Full sample_blocks support (block-level permutations, cluster wild bootstrap, cluster-summed HC2).
-      - Full multi-DoF omnibus score quadratic form when len(target_cols) >= 2.
+    Sequential self-stopping, block-streamed, heteroscedasticity-robust, block-exchangeable DA calibration:
+      - Pure mathematical regime split: exact stratified permutation whenever a discrete exchangeable
+        group exists (b_exact > 0), and continuous latent wild Mammen PLN bootstrap otherwise (e.g. continuous covariates).
+      - Exact deterministic orbit enumeration on finite discrete designs with honest combinatorial floor
+        p_min_attainable = 1 / b_orbit and zero randomised substitute on small discrete designs.
+      - When n_draws=None, draws in vectorized doubling batches until every leaf's BH q-value and
+        Grenander lfdr are settled against alpha within anytime-valid Wilson + jackknife bounds
+        (or Monte Carlo SE <= mc_tol, or exact orbit enumeration completes).
+      - Block-streamed over draws (O(B_blk * D * M) RAM) with O(G * M) online exceedance accumulation.
     """
     D, M = C_leaf.shape
     tcols = [target_cols] if isinstance(target_cols, (int, np.integer)) else list(target_cols)
@@ -695,6 +1048,8 @@ def run_exchangeable_da_inference(
     h0_raw = np.maximum(np.einsum("dp,mpq,dq->dm", X0, X0W0X0_inv, X0, optimize=True) * W0, 0.0)
     h0_mat = np.clip(h0_raw, 0.0, 0.90)
     X0_pairs = (X0[:, :, None] * X0[:, None, :]).reshape(D, P0 * P0) if (0 < P0 and P0 * P0 <= 4096) else None
+    X0W_flat = np.ascontiguousarray((X0[:, :, None] * W0[:, None, :]).reshape(D, P0 * M)) if P0 > 0 else None
+    X0_T = np.ascontiguousarray(X0.T)
 
     # Precompute sparse CSR cluster summation matrix when sample_blocks is provided
     has_blocks = sample_blocks is not None
@@ -727,9 +1082,14 @@ def run_exchangeable_da_inference(
     r0_obs = sr_obs - W0 * (X0 @ g0_obs.T)  # (D, M)
 
     def _prepare_1dof_design(x_blk: np.ndarray) -> tuple:
-        X0Wx = np.einsum("dp,dm,bd->bmp", X0, W0, x_blk, optimize=True)
-        gamma = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0Wx, optimize=True)
-        x_orth = x_blk[:, :, None] - np.einsum("dp,bmp->bdm", X0, gamma, optimize=True)
+        Bb_l = x_blk.shape[0]
+        if P0 > 0 and X0W_flat is not None:
+            X0Wx = (x_blk @ X0W_flat).reshape(Bb_l, P0, M).transpose(0, 2, 1)  # (Bb, M, P0)
+            gamma = np.matmul(X0W0X0_inv[None, :, :, :], X0Wx[:, :, :, None])[:, :, :, 0]  # (Bb, M, P0)
+            proj_x = (gamma.reshape(Bb_l * M, P0) @ X0_T).reshape(Bb_l, M, D).transpose(0, 2, 1)
+            x_orth = x_blk[:, :, None] - proj_x
+        else:
+            x_orth = np.broadcast_to(x_blk[:, :, None], (Bb_l, D, M)).copy()
         wx_orth = W0[None, :, :] * x_orth
         info = np.maximum(np.sum(wx_orth * x_orth, axis=1), 1e-12)  # (Bb, M)
         w_hc = (wx_orth * x_orth) / info[:, None, :]
@@ -777,12 +1137,9 @@ def run_exchangeable_da_inference(
             Psi = (x_orth * r_full * sqrt_inv_1mh) / info[:, None, :]
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
-        phi_post = np.empty_like(phi_hc_raw)
-        df_tot = np.empty_like(phi_hc_raw)
-        for bi in range(phi_hc_raw.shape[0]):
-            sp_hc, d0_b, _, _ = smyth_eb_shrink(phi_hc_raw[bi], df_des[bi])
-            phi_post[bi] = np.maximum(sp_hc, phi_min)
-            df_tot[bi] = np.minimum(d0_b, 1e4) + df_des[bi]
+        sp_hc, d0_b = smyth_eb_shrink_batch(phi_hc_raw, df_des)
+        phi_post = np.maximum(sp_hc, phi_min)
+        df_tot = np.minimum(d0_b, 1e4)[:, None] + df_des
 
         se = np.sqrt(phi_post / info)
         Psi -= np.mean(Psi, axis=1, keepdims=True)
@@ -843,12 +1200,9 @@ def run_exchangeable_da_inference(
             a_hc = np.maximum(np.einsum("bdjm,bdjm->bdm", u_raw, Iu, optimize=True), 0.0) * inv_1mh / float(q)
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
-        phi_post = np.empty_like(phi_hc_raw)
-        df_tot = np.empty_like(phi_hc_raw)
-        for bi in range(Bb):
-            sp_hc, d0_b, _, _ = smyth_eb_shrink(phi_hc_raw[bi], df_des[bi])
-            phi_post[bi] = np.maximum(sp_hc, phi_min)
-            df_tot[bi] = np.minimum(d0_b, 1e4) + df_des[bi]
+        sp_hc, d0_b = smyth_eb_shrink_batch(phi_hc_raw, df_des)
+        phi_post = np.maximum(sp_hc, phi_min)
+        df_tot = np.minimum(d0_b, 1e4)[:, None] + df_des
 
         c_q = _multivariate_cauchy_mode_batch(beta_vec, Info_mat, phi_post, v_tilde)
         beta_adj = beta_vec + c_q[:, None, :]
@@ -856,136 +1210,240 @@ def run_exchangeable_da_inference(
         F_omni = Q_adj / (float(q) * phi_post)
         return -f_dist.logsf(F_omni, float(q), df_tot)
 
-    # Decide exact permutation vs cluster/sample wild-residual bootstrap
+    # Pure mathematical regime split: exact stratified permutation whenever a discrete exchangeable group exists (b_exact > 0)
     rng = np.random.default_rng(seed)
     x_target_for_perm = Xp_obs[:, 0] if q == 1 else Xp_obs
-    b_exact = count_exact_permutations(x_target_for_perm, batch_strata, target_is_categorical, sample_blocks=sample_blocks)
-    use_perm = b_exact >= 32
-    B = int(n_draws)
+    perm_info = exact_permutation_space_info(
+        x_target_for_perm, batch_strata, target_is_categorical, sample_blocks=sample_blocks
+    )
+    use_perm = perm_info["b_exact"] > 0
+    b_orbit = int(perm_info["b_orbit"])
+    b_nontrivial = int(perm_info["b_nontrivial"])
+    p_min_attainable = float(perm_info["p_min_attainable"])
+    # Exact pooled-leaf minimum attainable BH q-value when 1 of M leaves achieves zero exceedances
+    # across b_nontrivial = b_orbit - 1 non-trivial orbits: p_min = 1 / (1 + (b_orbit - 1) * M), q_min = M * p_min.
+    q_min_attainable = (
+        float(M) / (1.0 + float(b_orbit - 1) * float(M))
+        if (use_perm and M > 0 and b_orbit > 1)
+        else (1.0 if use_perm else 0.0)
+    )
+    design_underpowered = bool(use_perm and q_min_attainable > float(alpha))
+    regime = "exact_stratified_permutation" if use_perm else "latent_wild_mammen_pln_bootstrap"
 
-    if use_perm:
-        regime = "exact_stratified_permutation"
-        enum_cap = 4 * B
-        B_target = max(b_exact - 2, 1) if b_exact <= enum_cap else B
-        perm_draws = generate_stratified_permutations(
-            x_target_for_perm, batch_strata, B_target, rng, sample_blocks=sample_blocks, exact_enum_cap=enum_cap
-        )
-        B_eff = int(perm_draws.shape[0])
-    else:
-        regime = "latent_wild_mammen_pln_bootstrap"
-        B_eff = B
-        phi_g = (1.0 + math.sqrt(5.0)) / 2.0
-        p_neg = (math.sqrt(5.0) + 1.0) / (2.0 * math.sqrt(5.0))
-        m_neg = -(phi_g - 1.0)
-        m_pos = phi_g
-        # Pre-generate (B_eff, n_units) Mammen multipliers (1 multiplier per biological block -> wild-cluster bootstrap!)
-        xi_units = np.where(rng.random((B_eff, n_units)) < p_neg, m_neg, m_pos)
-        u_neg = np.clip(m_neg * null_leaf.u_resid, -4.0, 4.0)
-        u_pos = np.clip(m_pos * null_leaf.u_resid, -4.0, 4.0)
-        log_mgf_u = np.log(p_neg * np.exp(u_neg) + (1.0 - p_neg) * np.exp(u_pos))
-
-    # Memory-bounded block size over B_eff draws (~64 MB working buffer per block!)
-    bytes_per_draw = max(D * M * 8, 1)
-    B_blk = max(1, min(B_eff, 64, int(64_000_000 // bytes_per_draw)))
-
+    # 1. Observed draw (cache fixed design quantities for bootstrap reuse)
     if q == 1:
         xp_obs = Xp_obs[:, 0]
         w_g_norm = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
-        # 1. Observed draw (cache fixed design quantities when bootstrap reuses xp_obs across all draws)
         obs_design_1 = _prepare_1dof_design(xp_obs[None, :])
         b_obs, se_obs, Psi_obs, df_obs = _eval_1dof_block(
             xp_obs[None, :], r0_obs[None, :, :], sr_obs[None, :, :], cached_design=obs_design_1
         )
-        c_obs, pi0_obs, eb_obs = stage2_asymmetric_eb_gauge_batch(b_obs, se_obs, null_leaf.df_total, v_tilde)
+        c_obs, pi0_obs, eb_obs, resp_null_obs = stage2_asymmetric_eb_gauge_batch(
+            b_obs, se_obs, null_leaf.df_total, v_tilde, return_resp=True
+        )
         beta_obs_adj = b_obs[0] + float(c_obs[0])
         t_leaf_obs = np.abs(beta_obs_adj / np.maximum(se_obs[0], 1e-12))
         lam_obs_arr, _, _, t_sure_obs = correlated_sure_witness_batch(
-            beta_obs_adj[None, :], se_obs, Psi_obs, eigvals_L, eigvecs_L, tau_cap=tau_comp
+            beta_obs_adj[None, :], se_obs, Psi_obs, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
         )
         obs_max_abs = -student_t.logsf(np.maximum(t_leaf_obs, t_sure_obs[0]), df=df_obs[0])
-
-        # 2. Block-streamed null draws (peak RAM strictly bounded by B_blk * D * M!)
-        null_max_abs = np.empty((B_eff, M), dtype=np.float64)
-        for s0 in range(0, B_eff, B_blk):
-            s1 = min(s0 + B_blk, B_eff)
-            nb = s1 - s0
-            if use_perm:
-                x_b = perm_draws[s0:s1]
-                r0_b = np.broadcast_to(r0_obs[None, :, :], (nb, D, M))
-                sr_b = np.broadcast_to(sr_obs[None, :, :], (nb, D, M))
-            else:
-                xi_b = xi_units[s0:s1][:, blk_inv]  # (nb, D)
-                eta_b = np.log(np.maximum(null_leaf.mu0, 1e-8))[None, :, :] + np.clip(
-                    xi_b[:, :, None] * null_leaf.u_resid[None, :, :], -4.0, 4.0
-                ) - log_mgf_u[None, :, :]
-                lam_b = np.clip(np.exp(eta_b) / np.maximum(kappa_leaf[None, :, :], 1e-4), 0.0, 1e9)
-                C_b = rng.poisson(lam_b).astype(np.float64) * kappa_leaf[None, :, :]
-                sr_b = laplace_score_newton(C_b, null_leaf.mu0[None, :, :], kappa_leaf[None, :, :], null_leaf.sigma2_0[None, None, :])
-                X0sr_b = np.einsum("dp,bdm->bmp", X0, sr_b, optimize=True)
-                g0_b = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0sr_b, optimize=True)
-                r0_b = sr_b - W0[None, :, :] * np.einsum("dp,bmp->bdm", X0, g0_b, optimize=True)
-                x_b = np.broadcast_to(xp_obs[None, :], (nb, D))
-
-            b_b, se_b, Psi_b, df_b = _eval_1dof_block(
-                x_b, r0_b, sr_b, cached_design=None if use_perm else obs_design_1
-            )
-            c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm) if M > 1 else np.zeros(nb, dtype=np.float64)
-            b_adj_b = b_b + c_b[:, None]
-            t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
-            _, _, _, t_sure_b = correlated_sure_witness_batch(
-                b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp
-            )
-            null_max_abs[s0:s1] = -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
-
         c_hat = float(c_obs[0])
         pi0_hat = float(pi0_obs[0])
+        leaf_resp_null = resp_null_obs[0]
         lam_obs = float(lam_obs_arr[0])
         h_ev = 1.0 / (1.0 + lam_obs * eigvals_L)
-        leaf_beta_eb_smooth = ((eb_obs[0] @ eigvecs_L) * h_ev) @ eigvecs_L.T
+        if leaf_degrees is not None:
+            sd_obs = np.sqrt(np.maximum(np.asarray(leaf_degrees, dtype=np.float64), 1e-30))
+            leaf_beta_eb_smooth = (((eb_obs[0] * sd_obs) @ eigvecs_L) * h_ev) @ eigvecs_L.T / sd_obs
+        else:
+            leaf_beta_eb_smooth = ((eb_obs[0] @ eigvecs_L) * h_ev) @ eigvecs_L.T
         leaf_beta_raw = beta_obs_adj
         leaf_se = se_obs[0]
+        obs_design_q = None
     else:
-        # Multi-DoF omnibus score test (q >= 2 columns, e.g. 3+ level factor or spline)
+        obs_design_1 = None
         obs_design_q = _prepare_omnibus_design(Xp_obs[None, :, :])
         obs_max_abs = _eval_omnibus_block(
             Xp_obs[None, :, :], r0_obs[None, :, :], sr_obs[None, :, :], cached_design=obs_design_q
         )[0]
-        null_max_abs = np.empty((B_eff, M), dtype=np.float64)
-        for s0 in range(0, B_eff, B_blk):
-            s1 = min(s0 + B_blk, B_eff)
-            nb = s1 - s0
-            if use_perm:
-                Xp_b = perm_draws[s0:s1]
-                r0_b = np.broadcast_to(r0_obs[None, :, :], (nb, D, M))
-                sr_b = np.broadcast_to(sr_obs[None, :, :], (nb, D, M))
-            else:
-                xi_b = xi_units[s0:s1][:, blk_inv]
-                eta_b = np.log(np.maximum(null_leaf.mu0, 1e-8))[None, :, :] + np.clip(
-                    xi_b[:, :, None] * null_leaf.u_resid[None, :, :], -4.0, 4.0
-                ) - log_mgf_u[None, :, :]
-                lam_b = np.clip(np.exp(eta_b) / np.maximum(kappa_leaf[None, :, :], 1e-4), 0.0, 1e9)
-                C_b = rng.poisson(lam_b).astype(np.float64) * kappa_leaf[None, :, :]
-                sr_b = laplace_score_newton(C_b, null_leaf.mu0[None, :, :], kappa_leaf[None, :, :], null_leaf.sigma2_0[None, None, :])
-                X0sr_b = np.einsum("dp,bdm->bmp", X0, sr_b, optimize=True)
-                g0_b = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0sr_b, optimize=True)
-                r0_b = sr_b - W0[None, :, :] * np.einsum("dp,bmp->bdm", X0, g0_b, optimize=True)
-                Xp_b = np.broadcast_to(Xp_obs[None, :, :], (nb, D, q))
-            null_max_abs[s0:s1] = _eval_omnibus_block(
-                Xp_b, r0_b, sr_b, cached_design=None if use_perm else obs_design_q
-            )
-
         c_hat = 0.0
-        pi0_hat = float(np.mean(obs_max_abs < np.median(null_max_abs)))
+        pi0_hat = 1.0
         lam_obs = 0.0
         leaf_beta_raw = np.zeros(M, dtype=np.float64)
         leaf_beta_eb_smooth = np.zeros(M, dtype=np.float64)
         leaf_se = np.zeros(M, dtype=np.float64)
+        leaf_resp_null = np.ones(M, dtype=np.float64)
 
-    # Exact pooled empirical p-values + plain unweighted BH q-values (eliminates mega-scale mass-weighted BH explosion!)
-    leaf_pval = _empirical_pvals_pooled(obs_max_abs, null_max_abs)
-    leaf_fdr = weighted_bh_qvals(leaf_pval)
-    leaf_lfdr = np.maximum(grenander_lfdr(leaf_pval), leaf_fdr)
+    # Degenerate discrete design with 0 non-trivial orbits (e.g. 1-vs-1)
+    if use_perm and b_nontrivial == 0:
+        ones_m = np.ones(M, dtype=np.float64)
+        return {
+            "c_hat": c_hat,
+            "pi0_hat": pi0_hat,
+            "lam_sure": lam_obs,
+            "q_star": float(alpha),
+            "calibration_regime": regime,
+            "n_draws_used": 0,
+            "p_min_attainable": 1.0,
+            "design_underpowered_for_alpha": True,
+            "b_orbit": b_orbit,
+            "mc_se_q": 0.0,
+            "mc_se_lfdr": 0.0,
+            "n_draws_capped": False,
+            "leaf_beta_raw": leaf_beta_raw,
+            "leaf_beta_eb": leaf_beta_eb_smooth,
+            "leaf_se": leaf_se,
+            "leaf_pval": ones_m,
+            "leaf_fdr": ones_m.copy(),
+            "leaf_lfdr": ones_m.copy(),
+            "leaf_sig": np.zeros(M, dtype=bool),
+            "obs_max_abs": obs_max_abs,
+            "leaf_ash_resp_null": leaf_resp_null,
+            "reference_weight_share": 1.0,
+            "alt_reference_lfc_shift": None,
+        }
+
+    # Prepare null generator (exact deduplicated permutation stream OR Mammen wild PLN bootstrap)
+    if use_perm:
+        assert batch_strata is not None
+        perm_stream = StratifiedPermutationStream(x_target_for_perm, batch_strata, rng, sample_blocks=sample_blocks)
+        p_neg = m_neg = m_pos = 0.0
+        log_mgf_u = None
+    else:
+        perm_stream = None
+        phi_g = (1.0 + math.sqrt(5.0)) / 2.0
+        p_neg = (math.sqrt(5.0) + 1.0) / (2.0 * math.sqrt(5.0))
+        m_neg = -(phi_g - 1.0)
+        m_pos = phi_g
+        u_neg = np.clip(m_neg * null_leaf.u_resid, -4.0, 4.0)
+        u_pos = np.clip(m_pos * null_leaf.u_resid, -4.0, 4.0)
+        log_mgf_u = np.log(p_neg * np.exp(u_neg) + (1.0 - p_neg) * np.exp(u_pos))
+
+    # Memory-bounded evaluation chunk size (~64 MB working buffer per chunk)
+    bytes_per_draw = max(D * M * 8, 1)
+    B_blk_max = max(1, min(64, int(64_000_000 // bytes_per_draw)))
+
+    tracker = SequentialCalibrationTracker(
+        obs_max_abs,
+        p_min_attainable=p_min_attainable,
+        b_nontrivial=b_nontrivial if use_perm else 0,
+        n_groups=16,
+    )
+    omni_med_list: list[float] = []
+
+    def _eval_and_ingest_perm(draws_arr: np.ndarray) -> None:
+        n_tot = draws_arr.shape[0]
+        for s0 in range(0, n_tot, B_blk_max):
+            s1 = min(s0 + B_blk_max, n_tot)
+            nb = s1 - s0
+            r0_b = np.broadcast_to(r0_obs[None, :, :], (nb, D, M))
+            sr_b = np.broadcast_to(sr_obs[None, :, :], (nb, D, M))
+            if q == 1:
+                x_b = draws_arr[s0:s1]
+                b_b, se_b, Psi_b, df_b = _eval_1dof_block(x_b, r0_b, sr_b, cached_design=None)
+                c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm)
+                b_adj_b = b_b + c_b[:, None]
+                t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
+                _, _, _, t_sure_b = correlated_sure_witness_batch(
+                    b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
+                )
+                null_chunk = -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
+            else:
+                Xp_b = draws_arr[s0:s1]
+                null_chunk = _eval_omnibus_block(Xp_b, r0_b, sr_b, cached_design=None)
+                omni_med_list.append(float(np.median(null_chunk)))
+            tracker.update(null_chunk)
+
+    def _eval_and_ingest_boot(n_want: int) -> None:
+        assert log_mgf_u is not None
+        log_mu0 = np.log(np.maximum(null_leaf.mu0, 1e-8))
+        inv_kap = 1.0 / np.maximum(kappa_leaf, 1e-4)
+        for s0 in range(0, n_want, B_blk_max):
+            nb = min(B_blk_max, n_want - s0)
+            xi_units_b = np.where(rng.random((nb, n_units)) < p_neg, m_neg, m_pos)
+            xi_b = xi_units_b[:, blk_inv]
+            eta_b = log_mu0[None, :, :] + np.clip(
+                xi_b[:, :, None] * null_leaf.u_resid[None, :, :], -4.0, 4.0
+            ) - log_mgf_u[None, :, :]
+            lam_b = np.clip(np.exp(eta_b) * inv_kap[None, :, :], 0.0, 1e9)
+            C_b = rng.poisson(lam_b).astype(np.float64) * kappa_leaf[None, :, :]
+            sr_b = laplace_score_newton(C_b, null_leaf.mu0[None, :, :], kappa_leaf[None, :, :], null_leaf.sigma2_0[None, None, :])
+            X0sr_b = np.einsum("dp,bdm->bmp", X0, sr_b, optimize=True)
+            g0_b = np.einsum("mpq,bmq->bmp", X0W0X0_inv, X0sr_b, optimize=True)
+            r0_b = sr_b - W0[None, :, :] * np.einsum("dp,bmp->bdm", X0, g0_b, optimize=True)
+            if q == 1:
+                x_b = np.broadcast_to(xp_obs[None, :], (nb, D))
+                b_b, se_b, Psi_b, df_b = _eval_1dof_block(x_b, r0_b, sr_b, cached_design=obs_design_1)
+                c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm)
+                b_adj_b = b_b + c_b[:, None]
+                t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
+                _, _, _, t_sure_b = correlated_sure_witness_batch(
+                    b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
+                )
+                null_chunk = -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
+            else:
+                Xp_b = np.broadcast_to(Xp_obs[None, :, :], (nb, D, q))
+                null_chunk = _eval_omnibus_block(Xp_b, r0_b, sr_b, cached_design=obs_design_q)
+                omni_med_list.append(float(np.median(null_chunk)))
+            tracker.update(null_chunk)
+
+    n_draws_capped = False
+    exact_done = False
+    if n_draws is not None:
+        # Caller requested an explicit draw budget
+        B_fixed = int(n_draws)
+        if use_perm and perm_stream is not None:
+            draws_arr, exact_done = perm_stream.draw_batch(B_fixed)
+            _eval_and_ingest_perm(draws_arr)
+        else:
+            _eval_and_ingest_boot(B_fixed)
+        mc_se_q, mc_se_lfdr = tracker.achieved_mc_se(exact_complete=exact_done, check_lfdr=True)
+    else:
+        # Exact sequential self-stopping in doubling batches with safety ceiling max_draws
+        mc_tol_eff = float(mc_tol) if mc_tol is not None else (0.05 * float(alpha))
+        cap_draws = max(int(max_draws), 1)
+        batch_want = min(_initial_batch_size(alpha, n_groups=tracker.G), cap_draws)
+        stage_k = 1
+        while True:
+            rem_cap = cap_draws - tracker.B_done
+            if rem_cap <= 0:
+                n_draws_capped = True
+                break
+            n_req = min(batch_want, rem_cap)
+            if use_perm and perm_stream is not None:
+                draws_arr, exact_done = perm_stream.draw_batch(n_req)
+                _eval_and_ingest_perm(draws_arr)
+            else:
+                _eval_and_ingest_boot(n_req)
+                exact_done = False
+            if tracker.is_settled(stage_k, alpha, mc_tol_eff, exact_complete=exact_done, leaf_masses=leaf_masses):
+                break
+            if tracker.B_done >= cap_draws:
+                n_draws_capped = True
+                warnings.warn(
+                    f"Self-stopping DA calibration reached max_draws={cap_draws} before all boundary leaves "
+                    f"settled within mc_tol={mc_tol_eff:.4g} (achieved mc_se_q={tracker.last_mc_se_q:.4g}, "
+                    f"mc_se_lfdr={tracker.last_mc_se_lfdr:.4g}).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                break
+            batch_want = max(tracker.B_done, batch_want)
+            stage_k += 1
+        mc_se_q, mc_se_lfdr = tracker.achieved_mc_se(exact_complete=exact_done, check_lfdr=True)
+
+    leaf_pval, leaf_fdr, leaf_lfdr = tracker.estimates()
     leaf_sig = leaf_fdr <= alpha
+    if q >= 2 and len(omni_med_list) > 0:
+        pi0_hat = float(np.mean(obs_max_abs < float(np.median(omni_med_list))))
+    if q == 1:
+        # Normalized spectral gauge weight supporting the chosen reference mode (point-null ash responsibility)
+        ref_weight_share, alt_ref_lfc_shift = assess_gauge_ambiguity(
+            b_obs[0], se_obs[0], v_tilde, c_hat, leaf_resp_null
+        )
+    else:
+        ref_weight_share = float(pi0_hat)
+        alt_ref_lfc_shift = None
 
     return {
         "c_hat": c_hat,
@@ -993,7 +1451,14 @@ def run_exchangeable_da_inference(
         "lam_sure": lam_obs,
         "q_star": float(alpha),
         "calibration_regime": regime,
-        "n_draws_used": int(B_eff),
+        "n_draws_used": int(tracker.B_done),
+        "p_min_attainable": p_min_attainable,
+        "q_min_attainable": q_min_attainable,
+        "design_underpowered_for_alpha": design_underpowered,
+        "b_orbit": b_orbit,
+        "mc_se_q": float(mc_se_q),
+        "mc_se_lfdr": float(mc_se_lfdr),
+        "n_draws_capped": bool(n_draws_capped),
         "leaf_beta_raw": leaf_beta_raw,
         "leaf_beta_eb": leaf_beta_eb_smooth,
         "leaf_se": leaf_se,
@@ -1002,4 +1467,7 @@ def run_exchangeable_da_inference(
         "leaf_lfdr": leaf_lfdr,
         "leaf_sig": leaf_sig,
         "obs_max_abs": obs_max_abs,
+        "leaf_ash_resp_null": leaf_resp_null,
+        "reference_weight_share": float(ref_weight_share),
+        "alt_reference_lfc_shift": alt_ref_lfc_shift,
     }

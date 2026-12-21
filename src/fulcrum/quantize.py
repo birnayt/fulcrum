@@ -103,7 +103,7 @@ def _hist_em_3start(
     v1: float,
     dx: float,
 ) -> list[tuple[float, float, float, float, float]]:
-    """Run deterministic 3-start (Ward, q05, q95) 1D 2-GMM EM on 256 histogram bins (0.1 ms)."""
+    """Vectorized deterministic mirror-symmetric 7-start (Ward, q05/q95, q15/q85, q30/q70) 1D 2-GMM EM on <=256 bins."""
     c_p = np.cumsum(p)
     c_px = np.cumsum(p * x)
     tot_x = float(c_px[-1])
@@ -117,49 +117,75 @@ def _hist_em_3start(
     bss = np.where(valid_w, wL_all * wR_all * (muL_all - muR_all) ** 2, -1.0)
     i_ward = int(np.argmax(bss))
     t_ward = 0.5 * (float(x[i_ward]) + float(x[i_ward + 1]))
-    t_q05 = float(x[min(int(np.searchsorted(c_p, 0.05)), len(x) - 1)])
-    t_q95 = float(x[min(int(np.searchsorted(c_p, 0.95)), len(x) - 1)])
+    c_rev = np.cumsum(p[::-1])
+    n_b = len(x)
+    t_q05 = float(x[min(int(np.searchsorted(c_p, 0.05)), n_b - 1)])
+    t_q95 = float(x[n_b - 1 - min(int(np.searchsorted(c_rev, 0.05)), n_b - 1)])
+    t_q15 = float(x[min(int(np.searchsorted(c_p, 0.15)), n_b - 1)])
+    t_q85 = float(x[n_b - 1 - min(int(np.searchsorted(c_rev, 0.15)), n_b - 1)])
+    t_q30 = float(x[min(int(np.searchsorted(c_p, 0.30)), n_b - 1)])
+    t_q70 = float(x[n_b - 1 - min(int(np.searchsorted(c_rev, 0.30)), n_b - 1)])
     v_floor = max(0.05 * v1, 4.0 * dx * dx)
     tol_m = 1e-6 * math.sqrt(v1)
 
-    cands: list[tuple[float, float, float, float, float]] = []
-    for t0 in (t_ward, t_q05, t_q95):
-        L = x <= t0
-        R = ~L
-        if not np.any(L) or not np.any(R):
-            continue
-        pL0 = float(np.sum(p[L]))
-        pR0 = 1.0 - pL0
-        if pL0 <= 1e-5 or pR0 <= 1e-5:
-            continue
-        piL = float(np.clip(pL0, 1e-3, 1.0 - 1e-3))
-        mL = float(np.sum(p[L] * x[L]) / pL0)
-        mR = float(np.sum(p[R] * x[R]) / pR0)
-        vL = max(float(np.sum(p[L] * (x[L] - mL) ** 2) / pL0), v_floor)
-        vR = max(float(np.sum(p[R] * (x[R] - mR) ** 2) / pR0), v_floor)
-        for _ in range(35):
-            lpL = math.log(piL) - 0.5 * (math.log(2.0 * math.pi * vL) + ((x - mL) ** 2) / vL)
-            lpR = math.log(1.0 - piL) - 0.5 * (math.log(2.0 * math.pi * vR) + ((x - mR) ** 2) / vR)
-            mx = np.maximum(lpL, lpR)
-            lse = mx + np.log(np.exp(lpL - mx) + np.exp(lpR - mx))
-            rL = np.exp(lpL - lse)
-            wL = p * rL
-            wR = p - wL
-            sL = float(np.sum(wL))
-            sR = 1.0 - sL
-            if sL <= 1e-6 or sR <= 1e-6:
+    L_all = np.stack(
+        (x <= t_ward, x <= t_q05, x < t_q95, x <= t_q15, x < t_q85, x <= t_q30, x < t_q70),
+        axis=0,
+    )
+    pL0 = L_all @ p
+    pR0 = 1.0 - pL0
+    ok = (pL0 > 1e-5) & (pR0 > 1e-5) & np.any(L_all, axis=1) & np.any(~L_all, axis=1)
+    if not np.any(ok):
+        return []
+    L_ok = L_all[ok]
+    pL0 = pL0[ok]
+    pR0 = pR0[ok]
+    px = p * x
+    piL = np.clip(pL0, 1e-3, 1.0 - 1e-3)
+    mL = (L_ok @ px) / pL0
+    mR = ((~L_ok) @ px) / pR0
+    dxL = x[None, :] - mL[:, None]
+    dxR = x[None, :] - mR[:, None]
+    vL = np.maximum(((L_ok * p[None, :]) * (dxL * dxL)).sum(axis=1) / pL0, v_floor)
+    vR = np.maximum((((~L_ok) * p[None, :]) * (dxR * dxR)).sum(axis=1) / pR0, v_floor)
+    active = np.ones(len(piL), dtype=bool)
+    log2pi = math.log(2.0 * math.pi)
+    for _ in range(35):
+        ia = np.flatnonzero(active)
+        if ia.size == 0:
+            break
+        pi_a = piL[ia][:, None]
+        mL_a = mL[ia][:, None]
+        mR_a = mR[ia][:, None]
+        vL_a = vL[ia][:, None]
+        vR_a = vR[ia][:, None]
+        lpL = np.log(pi_a) - 0.5 * (log2pi + np.log(vL_a) + ((x[None, :] - mL_a) ** 2) / vL_a)
+        lpR = np.log(1.0 - pi_a) - 0.5 * (log2pi + np.log(vR_a) + ((x[None, :] - mR_a) ** 2) / vR_a)
+        mx = np.maximum(lpL, lpR)
+        lse = mx + np.log(np.exp(lpL - mx) + np.exp(lpR - mx))
+        wL = p[None, :] * np.exp(lpL - lse)
+        wR = p[None, :] - wL
+        sL = wL.sum(axis=1)
+        sR = 1.0 - sL
+        good = (sL > 1e-6) & (sR > 1e-6)
+        if not np.all(good):
+            active[ia[~good]] = False
+            if not np.any(good):
                 break
-            piL_n = float(np.clip(sL, 1e-3, 1.0 - 1e-3))
-            mL_n = float(np.sum(wL * x) / sL)
-            mR_n = float(np.sum(wR * x) / sR)
-            vL_n = max(float(np.sum(wL * (x - mL_n) ** 2) / sL), v_floor)
-            vR_n = max(float(np.sum(wR * (x - mR_n) ** 2) / sR), v_floor)
-            move = abs(mL_n - mL) + abs(mR_n - mR)
-            piL, mL, mR, vL, vR = piL_n, mL_n, mR_n, vL_n, vR_n
-            if move < tol_m:
-                break
-        cands.append((piL, mL, vL, mR, vR))
-    return cands
+            ia = ia[good]
+            wL = wL[good]
+            wR = wR[good]
+            sL = sL[good]
+            sR = sR[good]
+        piL_n = np.clip(sL, 1e-3, 1.0 - 1e-3)
+        mL_n = (wL @ x) / sL
+        mR_n = (wR @ x) / sR
+        vL_n = np.maximum((wL * ((x[None, :] - mL_n[:, None]) ** 2)).sum(axis=1) / sL, v_floor)
+        vR_n = np.maximum((wR * ((x[None, :] - mR_n[:, None]) ** 2)).sum(axis=1) / sR, v_floor)
+        move = np.abs(mL_n - mL[ia]) + np.abs(mR_n - mR[ia])
+        piL[ia], mL[ia], mR[ia], vL[ia], vR[ia] = piL_n, mL_n, mR_n, vL_n, vR_n
+        active[ia[move < tol_m]] = False
+    return [(float(piL[i]), float(mL[i]), float(vL[i]), float(mR[i]), float(vR[i])) for i in range(len(piL))]
 
 
 def _1d_exact_gmm_bic_cpu(
@@ -321,25 +347,24 @@ def _streaming_accumulate_cpu(
     G = np.zeros((M, M), dtype=np.float64)
     cell_map = np.empty(N, dtype=np.int32)
 
-    C32 = leaf_centroids.astype(np.float32, copy=False)
-    c_norm2 = np.sum(C32 * C32, axis=1)
+    # Centered float64 quadratic distances & consistent K-dim isotropic log-det (O(N * q_use^2) sparse)
+    z_mean = np.mean(Z32, axis=0, dtype=np.float64)
+    C64 = np.asarray(leaf_centroids, dtype=np.float64) - z_mean[None, :]
+    c_norm2 = np.sum(C64 * C64, axis=1)
     med_var = max(float(np.median(leaf_iso_vars)), 1e-12)
     vars_safe = np.maximum(leaf_iso_vars, max(med_var * 1e-6, 1e-12))
-    inv_2var = (1.0 / (2.0 * vars_safe)).astype(np.float32)
+    inv_2var = 1.0 / (2.0 * vars_safe)
     k_det = leaf_k_eff if leaf_k_eff is not None else float(K)
-    log_prior = (
-        np.log(np.maximum(leaf_masses, 1e-30))
-        - 0.5 * k_det * np.log(vars_safe / med_var)
-    ).astype(np.float32)
+    log_prior = np.log(np.maximum(leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
 
     chunk = 16384
     q_use = min(q_cand, M)
     for start in range(0, N, chunk):
         end = min(start + chunk, N)
-        Zc = Z32[start:end]
+        Zc = Z32[start:end].astype(np.float64) - z_mean[None, :]
         nc = end - start
         z_norm2 = np.sum(Zc * Zc, axis=1, keepdims=True)
-        d2 = np.maximum(z_norm2 + c_norm2[None, :] - 2.0 * (Zc @ C32.T), 0.0)
+        d2 = np.maximum(z_norm2 + c_norm2[None, :] - 2.0 * (Zc @ C64.T), 0.0)
         if q_use < M:
             lp_all = log_prior[None, :] - d2 * inv_2var[None, :]
             cand = np.argpartition(-lp_all, q_use - 1, axis=1)[:, :q_use]
@@ -408,17 +433,22 @@ def _streaming_accumulate_cuda(
 
     N, K = Z_gpu.shape
     M = len(leaf_masses)
-    C_t = torch.as_tensor(leaf_centroids, dtype=torch.float32, device=torch_dev)
-    c_norm2 = torch.sum(C_t * C_t, dim=1)
-    med_var = max(float(np.median(leaf_iso_vars)), 1e-12)
-    vars_safe = np.maximum(leaf_iso_vars, max(med_var * 1e-6, 1e-12))
-    inv_2var = torch.as_tensor(1.0 / (2.0 * vars_safe), dtype=torch.float32, device=torch_dev)
-    k_det = leaf_k_eff if leaf_k_eff is not None else float(K)
-    log_prior = torch.as_tensor(
-        np.log(np.maximum(leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var),
-        dtype=torch.float32,
-        device=torch_dev,
-    )
+    with torch.no_grad():
+        z_mean_t = torch.zeros(K, dtype=torch.float64, device=torch_dev)
+        for s0 in range(0, N, 65536):
+            z_mean_t += torch.sum(Z_gpu[s0:min(s0 + 65536, N)].to(torch.float64), dim=0)
+        z_mean_t /= float(max(N, 1))
+        C_t = torch.as_tensor(leaf_centroids, dtype=torch.float64, device=torch_dev) - z_mean_t.unsqueeze(0)
+        c_norm2 = torch.sum(C_t * C_t, dim=1)
+        med_var = max(float(np.median(leaf_iso_vars)), 1e-12)
+        vars_safe = np.maximum(leaf_iso_vars, max(med_var * 1e-6, 1e-12))
+        inv_2var = torch.as_tensor(1.0 / (2.0 * vars_safe), dtype=torch.float64, device=torch_dev)
+        k_det = leaf_k_eff if leaf_k_eff is not None else float(K)
+        log_prior = torch.as_tensor(
+            np.log(np.maximum(leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var),
+            dtype=torch.float64,
+            device=torch_dev,
+        )
 
     C_leaf = torch.zeros((D, M), dtype=torch.float64, device=torch_dev)
     C2_leaf = torch.zeros((D, M), dtype=torch.float64, device=torch_dev)
@@ -431,7 +461,7 @@ def _streaming_accumulate_cuda(
         for start in range(0, N, chunk):
             end = min(start + chunk, N)
             nc = end - start
-            Zc = Z_gpu[start:end]
+            Zc = Z_gpu[start:end].to(torch.float64) - z_mean_t.unsqueeze(0)
             wc = w_gpu[start:end]
             dc = torch.as_tensor(donor_codes[start:end], dtype=torch.long, device=torch_dev)
 
@@ -493,18 +523,20 @@ def project_leaf_values_streaming(
     med_var = max(float(np.median(qm.leaf_iso_vars)), 1e-12)
     vars_safe = np.maximum(qm.leaf_iso_vars, max(med_var * 1e-6, 1e-12))
     k_det = qm.leaf_k_eff if qm.leaf_k_eff is not None else float(K)
+    z_mean = np.mean(Z32, axis=0, dtype=np.float64)
     torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
     q_use = min(qm.q_cand, M)
     out = np.empty((N, n_cols), dtype=np.float64)
 
     if torch_dev is not None:
         import torch
-        C_t = torch.as_tensor(qm.leaf_centroids, dtype=torch.float32, device=torch_dev)
+        z_mean_t = torch.as_tensor(z_mean, dtype=torch.float64, device=torch_dev)
+        C_t = torch.as_tensor(qm.leaf_centroids, dtype=torch.float64, device=torch_dev) - z_mean_t.unsqueeze(0)
         c_norm2 = torch.sum(C_t * C_t, dim=1)
-        inv_2var = torch.as_tensor(1.0 / (2.0 * vars_safe), dtype=torch.float32, device=torch_dev)
+        inv_2var = torch.as_tensor(1.0 / (2.0 * vars_safe), dtype=torch.float64, device=torch_dev)
         log_prior = torch.as_tensor(
             np.log(np.maximum(qm.leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var),
-            dtype=torch.float32,
+            dtype=torch.float64,
             device=torch_dev,
         )
         V_t = torch.as_tensor(V, dtype=torch.float64, device=torch_dev)
@@ -512,7 +544,7 @@ def project_leaf_values_streaming(
         with torch.no_grad():
             for start in range(0, N, chunk):
                 end = min(start + chunk, N)
-                Zc = torch.as_tensor(Z32[start:end], dtype=torch.float32, device=torch_dev)
+                Zc = torch.as_tensor(Z32[start:end], dtype=torch.float64, device=torch_dev) - z_mean_t.unsqueeze(0)
                 z_norm2 = torch.sum(Zc * Zc, dim=1, keepdim=True)
                 d2 = torch.clamp(z_norm2 + c_norm2.unsqueeze(0) - 2.0 * (Zc @ C_t.T), min=0.0)
                 if q_use < M:
@@ -539,19 +571,17 @@ def project_leaf_values_streaming(
                     res_c = P_d @ V_t
                 out[start:end] = res_c.cpu().numpy()
     else:
-        C32 = qm.leaf_centroids.astype(np.float32, copy=False)
-        c_norm2 = np.sum(C32 * C32, axis=1)
-        inv_2var = (1.0 / (2.0 * vars_safe)).astype(np.float32)
-        log_prior = (
-            np.log(np.maximum(qm.leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
-        ).astype(np.float32)
+        C64 = np.asarray(qm.leaf_centroids, dtype=np.float64) - z_mean[None, :]
+        c_norm2 = np.sum(C64 * C64, axis=1)
+        inv_2var = 1.0 / (2.0 * vars_safe)
+        log_prior = np.log(np.maximum(qm.leaf_masses, 1e-30)) - 0.5 * k_det * np.log(vars_safe / med_var)
         chunk = 16384
         for start in range(0, N, chunk):
             end = min(start + chunk, N)
-            Zc = Z32[start:end]
+            Zc = Z32[start:end].astype(np.float64) - z_mean[None, :]
             nc = end - start
             z_norm2 = np.sum(Zc * Zc, axis=1, keepdims=True)
-            d2 = np.maximum(z_norm2 + c_norm2[None, :] - 2.0 * (Zc @ C32.T), 0.0)
+            d2 = np.maximum(z_norm2 + c_norm2[None, :] - 2.0 * (Zc @ C64.T), 0.0)
             if q_use < M:
                 lp_all = log_prior[None, :] - d2 * inv_2var[None, :]
                 cand = np.argpartition(-lp_all, q_use - 1, axis=1)[:, :q_use]
@@ -733,7 +763,7 @@ def build_quantized_manifold(
                     e_p = min(s_p + 262144, n_loc)
                     left_mask[s_p:e_p] = (((Z_gpu[idx_t[s_p:e_p]].to(torch.float64) - cent_t64) @ ax_best64) <= best_cut).cpu().numpy()
         else:
-            projs = ((Z32[node.indices] - node.centroid.astype(np.float32)) @ axes_mat).astype(np.float64)
+            projs = (Z32[node.indices].astype(np.float64) - node.centroid[None, :]) @ axes_mat.astype(np.float64)
             wi_node = w[node.indices]
             best_bic = -np.inf
             best_axis = None

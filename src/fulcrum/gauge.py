@@ -172,9 +172,11 @@ def stage1_cauchy_donor_offsets(
 def _cauchy_mode_batch(beta: np.ndarray, se: np.ndarray, w: np.ndarray) -> np.ndarray:
     """Vectorized v_tilde-weighted Cauchy MLE for Stage-2 compositional shift across (B, M) with weighted-median init."""
     B, M = beta.shape
+    if M == 0:
+        return np.zeros(B, dtype=np.float64)
     se2 = se * se
     se_med = np.median(se, axis=1, keepdims=True)
-    scale2 = np.maximum(se2, 0.25 * se_med * se_med)
+    scale2 = np.maximum(np.maximum(se2, 0.25 * se_med * se_med), 1e-30)
 
     # Vectorized weighted median initialization per row (immune to non-convex mean-init local minima!)
     order = np.argsort(beta, axis=1)
@@ -188,7 +190,7 @@ def _cauchy_mode_batch(beta: np.ndarray, se: np.ndarray, w: np.ndarray) -> np.nd
     for _ in range(25):
         x = beta + c[:, None]
         wt = w[None, :] / (scale2 + x * x)
-        c_new = -np.sum(wt * beta, axis=1) / np.maximum(np.sum(wt, axis=1), 1e-30)
+        c_new = c - np.sum(wt * x, axis=1) / np.maximum(np.sum(wt, axis=1), 1e-30)
         if float(np.max(np.abs(c_new - c))) < 1e-7:
             c = c_new
             break
@@ -204,7 +206,7 @@ def _multivariate_cauchy_mode_batch(
 ) -> np.ndarray:
     """Vectorized q-dimensional multivariate Cauchy MLE for omnibus Stage-2 compositional gauge (B, q)."""
     B, M, q = beta_vec.shape
-    if M <= 1:
+    if M == 0:
         return np.zeros((B, q), dtype=np.float64)
     w_n = w / max(float(np.sum(w)), 1e-12)
     Sigma_inv = Info_mat / np.maximum(phi_post, 1e-8)[:, :, None, None]  # (B, M, q, q)
@@ -227,8 +229,8 @@ def _multivariate_cauchy_mode_batch(
         wt = w_n[None, :] * eta
         H = np.einsum("bm,bmjk->bjk", wt, Sigma_inv, optimize=True)
         tr_h = np.maximum(np.trace(H, axis1=1, axis2=2) / float(q), 1e-12)
-        rhs = -np.einsum("bm,bmjk,bmk->bj", wt, Sigma_inv, beta_vec, optimize=True)
-        c_new = np.linalg.solve(H + (1e-8 * tr_h)[:, None, None] * eye_q, rhs[:, :, None])[:, :, 0]
+        rhs = -np.einsum("bm,bmjk,bmk->bj", wt, Sigma_inv, x, optimize=True)
+        c_new = c + np.linalg.solve(H + (1e-8 * tr_h)[:, None, None] * eye_q, rhs[:, :, None])[:, :, 0]
         if float(np.max(np.abs(c_new - c))) < 1e-6:
             c = c_new
             break
@@ -242,7 +244,8 @@ def stage2_asymmetric_eb_gauge_batch(
     df: np.ndarray,
     v_tilde: np.ndarray,
     n_em: int = 25,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_resp: bool = False,
+):
     """
     Row-independent Stage-2 Compositional Gauge & Sign-Preserving Symmetric EB Posterior Mean:
       1. Exact v_tilde-weighted Cauchy/Lorentzian mode MLE c_hat (strictly identifiable without any
@@ -260,10 +263,13 @@ def stage2_asymmetric_eb_gauge_batch(
         se = se[None, :]
     B, M = beta.shape
     df = np.broadcast_to(np.maximum(np.asarray(df, dtype=np.float64), 2.0), (M,))
-    if M <= 1:
+    if M == 0:
         z = np.zeros(B, dtype=np.float64)
         o = np.ones(B, dtype=np.float64)
-        pm = beta.copy()
+        pm = np.zeros((B, 0), dtype=np.float64)
+        rn = np.ones((B, 0), dtype=np.float64)
+        if return_resp:
+            return (float(z[0]), float(o[0]), pm[0], rn[0]) if squeeze else (z, o, pm, rn)
         return (float(z[0]), float(o[0]), pm[0]) if squeeze else (z, o, pm)
 
     w = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
@@ -311,6 +317,53 @@ def stage2_asymmetric_eb_gauge_batch(
     shrink_g = sig2_3 / tot_var_g
     eb_post = x * np.sum(resp[:, :, 1:] * shrink_g, axis=2)
     pi0_opt = pi[:, 0]
+    resp_null = np.clip(resp[:, :, 0], 0.0, 1.0)
+    if return_resp:
+        if squeeze:
+            return float(c_opt[0]), float(pi0_opt[0]), eb_post[0], resp_null[0]
+        return c_opt, pi0_opt, eb_post, resp_null
     if squeeze:
         return float(c_opt[0]), float(pi0_opt[0]), eb_post[0]
     return c_opt, pi0_opt, eb_post
+
+
+def assess_gauge_ambiguity(
+    beta: np.ndarray,
+    se: np.ndarray,
+    v_tilde: np.ndarray,
+    c_opt: float,
+    ref_support: np.ndarray,
+) -> tuple[float, float | None]:
+    """
+    Assess compositional reference gauge identifiability from proportions alone.
+
+    Returns:
+      - reference_weight_share: normalized spectral heat-trace gauge weight supporting
+        the chosen reference mode: sum_m w_m * ref_support_m.
+      - alt_reference_lfc_shift: alternative reference shift in log2 units (c_alt - c_opt) / ln(2)
+        computed via the same weighted Cauchy mode on residual non-reference weight
+        w_m * (1 - ref_support_m) whenever reference_weight_share < 0.5 (0.5 is the exact
+        breakdown point of a weighted median), else None.
+    """
+    b = np.asarray(beta, dtype=np.float64)
+    s = np.maximum(np.asarray(se, dtype=np.float64), 1e-8)
+    M = len(b)
+    if M <= 1:
+        return 1.0, None
+    w = np.asarray(v_tilde, dtype=np.float64)
+    w_sum = float(np.sum(w))
+    if w_sum <= 1e-12:
+        return 1.0, None
+    w = w / w_sum
+    rs = np.clip(np.asarray(ref_support, dtype=np.float64), 0.0, 1.0)
+    ref_share = float(np.clip(np.sum(w * rs), 0.0, 1.0))
+    # 0.5 is the exact breakdown point of a weighted median: when less than half the gauge weight
+    # supports the chosen reference mode, proportions alone cannot distinguish majority expansion
+    # from minority depletion, so we report the competing Cauchy mode on the residual weight.
+    if ref_share < 0.5:
+        w_alt = w * np.maximum(1.0 - rs, 0.0)
+        w_alt_sum = float(np.sum(w_alt))
+        if w_alt_sum > 1e-12:
+            c_alt = float(_cauchy_mode_batch(b[None, :], s[None, :], w_alt / w_alt_sum)[0])
+            return ref_share, float((c_alt - float(c_opt)) / math.log(2.0))
+    return ref_share, None

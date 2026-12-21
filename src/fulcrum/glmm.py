@@ -309,6 +309,62 @@ def smyth_eb_shrink(
     return s2_post, d0, s02, df + d0
 
 
+def smyth_eb_shrink_batch(
+    s2_mat: np.ndarray,
+    df_mat: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Exact vectorized 2D batch evaluation of Smyth (2004) Empirical Bayes variance moderation.
+    Matches row-wise smyth_eb_shrink(s2_mat[b], df_mat[b]) identically across all B rows.
+    Returns (s2_post (B, M), d0 (B,)).
+    """
+    s2 = np.asarray(s2_mat, dtype=np.float64)
+    df = np.maximum(np.asarray(df_mat, dtype=np.float64), 1.0)
+    B, M = s2.shape
+    valid = np.isfinite(s2) & (s2 > 0.0) & np.isfinite(df) & (df >= 1.0)
+    n_val = np.sum(valid, axis=1)  # (B,)
+
+    s2_post = s2.copy()
+    d0_out = np.zeros(B, dtype=np.float64)
+    if not np.any(n_val >= 3):
+        return s2_post, d0_out
+
+    # Fast path when all rows have all entries valid (common case in DA score draws)
+    all_valid = bool(np.all(valid)) and M >= 3
+    if all_valid:
+        half_df = 0.5 * df
+        e_z = np.log(s2) - digamma(half_df) + np.log(half_df)
+        mean_ez = np.mean(e_z, axis=1)
+        var_ez = np.var(e_z, axis=1, ddof=1) - np.mean(polygamma(1, half_df), axis=1)
+        small_v = var_ez <= 1e-6
+        d0_out[small_v] = 1e6
+        if np.any(small_v):
+            s2_post[small_v] = np.exp(mean_ez[small_v])[:, None]
+        act = ~small_v
+        if np.any(act):
+            ve = var_ez[act]
+            y = np.maximum(1.0 / ve, 1e-2)
+            for _ in range(30):
+                f_val = polygamma(1, y) - ve
+                upd = np.abs(f_val) >= 1e-10
+                if not np.any(upd):
+                    break
+                fp_val = polygamma(2, y[upd])
+                y_new = y[upd] - f_val[upd] / fp_val
+                y[upd] = np.where(y_new <= 1e-4, 0.5 * y[upd], y_new)
+            d0_a = 2.0 * y
+            s02_a = np.exp(mean_ez[act] + digamma(0.5 * d0_a) - np.log(0.5 * d0_a))
+            d0_out[act] = d0_a
+            s2_post[act] = (d0_a[:, None] * s02_a[:, None] + df[act] * s2[act]) / (d0_a[:, None] + df[act])
+        return s2_post, d0_out
+
+    for bi in range(B):
+        sp_b, d0_b, _, _ = smyth_eb_shrink(s2[bi], df[bi])
+        s2_post[bi] = sp_b
+        d0_out[bi] = d0_b
+    return s2_post, d0_out
+
+
 def _batched_wls(X: np.ndarray, W: np.ndarray, y: np.ndarray, ridge: float = 1e-7) -> tuple[np.ndarray, np.ndarray]:
     """Batched weighted least squares across M anchors: X (D, P), W (D, M), y (D, M) -> beta (M, P), XtWX (M, P, P)."""
     D, P = X.shape

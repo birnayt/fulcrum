@@ -7,11 +7,11 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .quantize import QuantizedManifold, build_quantized_manifold, project_leaf_values_streaming
+from .quantize import TreeNode, QuantizedManifold, build_quantized_manifold, project_leaf_values_streaming
 from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
 from .glmm import build_design_matrix, fit_null_only_batch
 from .wfr import normal_bundle_macro_wfr_pullback
-from .calibration import run_exchangeable_da_inference
+from .calibration import exact_permutation_space_info, run_exchangeable_da_inference
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
 
 
@@ -26,7 +26,7 @@ class FulcrumResult:
     normal_disp: np.ndarray         # (N,) normal-bundle displacement magnitude
     did_align: bool                 # True if Macro-WFR pullback was applied (align='auto')
     contrast_name: str              # Tested contrast column, omnibus term, or linear contrast
-    calibration_regime: str         # exact_stratified_permutation or latent_wild_mammen_pln_bootstrap
+    calibration_regime: str         # exact_stratified_permutation, latent_wild_mammen_pln_bootstrap, or empty_latent
     n_leaves: int                   # Number of data-driven manifold leaves M
     q_star: float                   # Significance level alpha
     pi0_hat: float                  # Stage-2 unconstrained EB null proportion
@@ -42,6 +42,14 @@ class FulcrumResult:
     state_mag: np.ndarray | None = None
     intrinsic: IntrinsicShiftResult | None = None
     gene_names: np.ndarray | None = None
+    p_min_attainable: float = 0.0   # Exact minimum attainable permutation p-value (1 / b_orbit for discrete designs)
+    design_underpowered_for_alpha: bool = False  # True when p_min_attainable > alpha
+    n_draws_used: int = 0           # Exact number of null draws evaluated
+    mc_se_q: float = 0.0            # Achieved worst-case Monte Carlo SE on DA BH q-values (0.0 on exact enum)
+    mc_se_lfdr: float = 0.0         # Achieved worst-case Monte Carlo SE on DA Grenander lfdr (0.0 on exact enum)
+    n_draws_capped: bool = False    # True if sequential self-stopping reached max_draws ceiling
+    reference_weight_share: float = 1.0  # Spectral heat-trace gauge weight supporting chosen reference
+    alt_reference_lfc_shift: float | None = None  # Alternative reference shift (log2) if ref share < 0.5
 
     def gene_table(self, top_n: int = 30) -> pd.DataFrame:
         """Return top genes driving intrinsic transcriptional state shifts."""
@@ -64,6 +72,145 @@ class FulcrumResult:
         return df.head(top_n).reset_index(drop=True)
 
 
+def _build_empty_latent_result(
+    N: int,
+    donor_labels: np.ndarray,
+    X: np.ndarray,
+    target_cols: list[int],
+    batch_strata: np.ndarray | None,
+    target_is_cat: bool,
+    blocks_aligned: np.ndarray | None,
+    contrast_label: str,
+    alpha: float,
+    test_intrinsic: bool,
+    X_expr,
+    gene_names,
+    t0: float,
+) -> FulcrumResult:
+    """Return a valid, single-leaf no-structure FulcrumResult when Z has 0 latent columns (shape (N, 0))."""
+    donor_names, donor_codes, donor_counts = np.unique(donor_labels, return_inverse=True, return_counts=True)
+    donor_codes = donor_codes.astype(np.int32)
+    D = len(donor_names)
+    n_eff_donor = float(D / np.sum(1.0 / np.maximum(donor_counts.astype(np.float64), 1.0))) if D > 0 else 0.0
+    w = (1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))) if N > 0 and D > 0 else np.zeros(N, dtype=np.float64)
+    mass_cut = 1.0 - 1.0 / max(n_eff_donor, 2.0)
+    node0 = TreeNode(
+        node_id=0,
+        parent=-1,
+        depth=0,
+        indices=None,
+        mass=1.0,
+        n_eff_node=n_eff_donor,
+        centroid=np.zeros(0, dtype=np.float64),
+        iso_var=0.0,
+        k_eff=0.0,
+        n_cells=N,
+        left=-1,
+        right=-1,
+        leaf_id=0,
+    )
+    C_leaf = donor_counts.astype(np.float64)[:, None]
+    qm = QuantizedManifold(
+        nodes=[node0],
+        leaf_node_ids=np.array([0], dtype=np.int32),
+        leaf_centroids=np.zeros((1, 0), dtype=np.float64),
+        leaf_iso_vars=np.zeros(1, dtype=np.float64),
+        leaf_masses=np.ones(1, dtype=np.float64),
+        cell_leaf_hard=np.zeros(N, dtype=np.int32),
+        donor_codes=donor_codes,
+        donor_names=donor_names,
+        donor_counts=donor_counts,
+        n_eff_donor=n_eff_donor,
+        cell_weights=w,
+        C_leaf=C_leaf,
+        C2_leaf=C_leaf.copy(),
+        kappa_leaf=np.ones((D, 1), dtype=np.float64),
+        gram_leaves=np.ones((1, 1), dtype=np.float64),
+        q_cand=1,
+        mass_cut=mass_cut,
+        leaf_k_eff=np.zeros(1, dtype=np.float64),
+    )
+
+    x_target_for_perm = X[:, target_cols[0]] if len(target_cols) == 1 else X[:, target_cols]
+    pinfo = exact_permutation_space_info(
+        x_target_for_perm, batch_strata, target_is_cat, sample_blocks=blocks_aligned
+    )
+    p_min = float(pinfo["p_min_attainable"])
+    underpowered = bool(pinfo["b_exact"] > 0 and p_min > float(alpha))
+
+    leaf_df = pd.DataFrame({
+        "leaf_id": np.array([0], dtype=int),
+        "mass": np.array([1.0], dtype=np.float64),
+        "heat_trace_weight": np.array([1.0], dtype=np.float64),
+        "lfc_log2": np.array([0.0], dtype=np.float64),
+        "lfc_raw_log2": np.array([0.0], dtype=np.float64),
+        "se_log2": np.array([0.0], dtype=np.float64),
+        "pval": np.array([1.0], dtype=np.float64),
+        "fdr": np.array([1.0], dtype=np.float64),
+        "sig": np.array([False], dtype=bool),
+    })
+
+    intr_res: IntrinsicShiftResult | None = None
+    if test_intrinsic and X_expr is not None:
+        G = int(X_expr.shape[1])
+        intr_res = IntrinsicShiftResult(
+            leaf_f_stat=np.zeros(1, dtype=np.float64),
+            leaf_pval=np.ones(1, dtype=np.float64),
+            leaf_fdr=np.ones(1, dtype=np.float64),
+            leaf_sig=np.zeros(1, dtype=bool),
+            leaf_shift_mag=np.zeros(1, dtype=np.float64),
+            cell_score=np.zeros(N, dtype=np.float64),
+            cell_fdr=np.ones(N, dtype=np.float64),
+            cell_sig=np.zeros(N, dtype=bool),
+            cell_shift_mag=np.zeros(N, dtype=np.float64),
+            gene_tstat=np.zeros(G, dtype=np.float64),
+            gene_lfc=np.zeros(G, dtype=np.float64),
+            gene_pval=np.ones(G, dtype=np.float64),
+            gene_fdr=np.ones(G, dtype=np.float64),
+            q_star=float(alpha),
+            calibration_regime="empty_latent",
+            exposure_norm_applied=False,
+            p_min_attainable=p_min,
+            design_underpowered_for_alpha=underpowered,
+            n_draws_used=0,
+        )
+        leaf_df["state_f_stat"] = intr_res.leaf_f_stat
+        leaf_df["state_pval"] = intr_res.leaf_pval
+        leaf_df["state_fdr"] = intr_res.leaf_fdr
+        leaf_df["state_sig"] = intr_res.leaf_sig
+        leaf_df["state_mag"] = intr_res.leaf_shift_mag
+
+    return FulcrumResult(
+        da_lfc=np.zeros(N, dtype=np.float64),
+        da_fdr=np.ones(N, dtype=np.float64),
+        da_score=np.zeros(N, dtype=np.float64),
+        da_sig=np.zeros(N, dtype=bool),
+        birth_index=np.zeros(N, dtype=np.float64),
+        normal_disp=np.zeros(N, dtype=np.float64),
+        did_align=False,
+        contrast_name=contrast_label,
+        calibration_regime="empty_latent",
+        n_leaves=1,
+        q_star=float(alpha),
+        pi0_hat=1.0,
+        c_hat_log2=0.0,
+        lam_sure=0.0,
+        tau_comp=0.0,
+        elapsed_s=time.perf_counter() - t0,
+        leaf_table=leaf_df,
+        manifold=qm,
+        state_score=intr_res.cell_score if intr_res is not None else None,
+        state_fdr=intr_res.cell_fdr if intr_res is not None else None,
+        state_sig=intr_res.cell_sig if intr_res is not None else None,
+        state_mag=intr_res.cell_shift_mag if intr_res is not None else None,
+        intrinsic=intr_res,
+        gene_names=np.asarray(gene_names, dtype=str) if gene_names is not None else None,
+        p_min_attainable=p_min,
+        design_underpowered_for_alpha=underpowered,
+        n_draws_used=0,
+    )
+
+
 def fit_arrays(
     Z: np.ndarray,
     sample_ids: np.ndarray,
@@ -75,28 +222,31 @@ def fit_arrays(
     test_intrinsic: bool = False,
     align: str = "auto",
     alpha: float = 0.05,
-    n_draws: int = 1000,
+    n_draws: int | None = None,
     seed: int = 0,
     device: str = "auto",
     sample_blocks: np.ndarray | list | None = None,
-    exposure_norm: str = "median_ratio",
+    exposure_norm: str = "auto",
+    expression_source: str = "X",
 ) -> FulcrumResult:
     """
     Core NumPy/SciPy API for Fulcrum. Works directly on an embedding matrix Z (N, K),
     per-cell sample IDs (N,), and a sample-level metadata DataFrame indexed by sample ID.
     Pass sample_blocks (length D, aligned with sample_meta or unique sample IDs) for nested/repeated-measures designs.
+    When n_draws=None (default), uses exact sequential self-stopping draws (or exact orbit enumeration on finite designs).
     """
     t0 = time.perf_counter()
     if align not in ("auto", "none"):
         raise ValueError(f"align must be 'auto' or 'none', got {align!r}")
-    if exposure_norm not in ("median_ratio", "none"):
-        raise ValueError(f"exposure_norm must be 'median_ratio' or 'none', got {exposure_norm!r}")
+    if exposure_norm not in ("auto", "median_ratio", "none"):
+        raise ValueError(f"exposure_norm must be 'auto', 'median_ratio', or 'none', got {exposure_norm!r}")
     if device not in ("auto", "cpu", "cuda"):
         raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
     if not (isinstance(alpha, (int, float)) and np.isfinite(alpha) and 0.0 < float(alpha) < 1.0):
         raise ValueError(f"alpha must be finite in (0, 1), got {alpha!r}")
-    if isinstance(n_draws, bool) or not (isinstance(n_draws, (int, np.integer)) and int(n_draws) >= 1):
-        raise ValueError(f"n_draws must be an integer >= 1, got {n_draws!r}")
+    if n_draws is not None:
+        if isinstance(n_draws, bool) or not (isinstance(n_draws, (int, np.integer)) and int(n_draws) >= 1):
+            raise ValueError(f"n_draws must be None or an integer >= 1, got {n_draws!r}")
     Z_chk = np.asarray(Z)
     if Z_chk.ndim != 2:
         raise ValueError(f"Embedding Z must be 2D (N, K), got shape {Z_chk.shape}")
@@ -111,7 +261,6 @@ def fit_arrays(
         elif isinstance(X_expr, np.ndarray):
             if not np.all(np.isfinite(X_expr)):
                 raise ValueError("X_expr contains NaN or infinite values.")
-        # For backed AnnData / h5py datasets, per-chunk finiteness is verified during streaming in intrinsic.py
 
     donor_labels = np.asarray(sample_ids, dtype=str)
     donor_names = np.unique(donor_labels)
@@ -144,6 +293,31 @@ def fit_arrays(
     X, col_names, target_cols, batch_strata, target_is_cat, contrast_label = build_design_matrix(
         meta_aligned, design, contrast
     )
+
+    # Handle empty (N, 0) latent embeddings cleanly without inventing structure
+    if Z_chk.shape[1] == 0:
+        warnings.warn(
+            f"Embedding Z has 0 latent dimensions (shape {Z_chk.shape}); returning a single-leaf "
+            f"no-structure FulcrumResult with zero differential abundance or state-shift calls.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return _build_empty_latent_result(
+            N=int(Z_chk.shape[0]),
+            donor_labels=donor_labels,
+            X=X,
+            target_cols=target_cols,
+            batch_strata=batch_strata,
+            target_is_cat=target_is_cat,
+            blocks_aligned=blocks_aligned,
+            contrast_label=contrast_label,
+            alpha=float(alpha),
+            test_intrinsic=test_intrinsic,
+            X_expr=X_expr,
+            gene_names=gene_names,
+            t0=t0,
+        )
+
     tset = set(target_cols)
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
@@ -191,7 +365,39 @@ def fit_arrays(
         alpha=alpha,
         seed=seed,
         sample_blocks=blocks_aligned,
+        leaf_degrees=np.sum(qm.gram_leaves, axis=1),
     )
+
+    if da_res["reference_weight_share"] < 0.5 and da_res["alt_reference_lfc_shift"] is not None:
+        warnings.warn(
+            f"Compositional reference gauge is ambiguous from proportions alone: only "
+            f"{da_res['reference_weight_share']:.1%} (< 50%, the weighted-median breakdown point) "
+            f"of spectral gauge weight supports the chosen reference mode. Under the competing "
+            f"reference mode, all log2 fold-changes shift by "
+            f"{da_res['alt_reference_lfc_shift']:+.3f} (stored on result.alt_reference_lfc_shift).",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    if da_res["design_underpowered_for_alpha"]:
+        if da_res["p_min_attainable"] > float(alpha):
+            warnings.warn(
+                f"Discrete design has only {da_res['b_orbit']} distinct stratified permutation(s) "
+                f"(p_min_attainable={da_res['p_min_attainable']:.4g} > alpha={float(alpha):.4g}); "
+                f"exact permutation testing cannot call significance at alpha={float(alpha):.4g}.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            warnings.warn(
+                f"Discrete design has {da_res['b_orbit']} distinct stratified permutation(s) across "
+                f"{int(da_res['leaf_fdr'].shape[0])} leaves (single-leaf BH floor "
+                f"q_min_attainable={da_res['q_min_attainable']:.4g} > alpha={float(alpha):.4g}, "
+                f"p_min_attainable={da_res['p_min_attainable']:.4g}); single isolated shifted leaves "
+                f"cannot reach alpha={float(alpha):.4g}, while multi-leaf shifts remain detectable.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     # 4. Project leaf DA quantities to single cells
     inv_ln2 = 1.0 / np.log(2.0)
@@ -210,7 +416,7 @@ def fit_arrays(
     if test_intrinsic and X_expr is not None:
         intr_res = test_intrinsic_state_shift(
             Z_work, X_expr, qm, X, target_cols, batch_strata, target_is_cat,
-            alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm,
+            alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm, expression_source=expression_source,
         )
 
     leaf_df = pd.DataFrame({
@@ -256,6 +462,14 @@ def fit_arrays(
         state_mag=intr_res.cell_shift_mag if intr_res is not None else None,
         intrinsic=intr_res,
         gene_names=np.asarray(gene_names, dtype=str) if gene_names is not None else None,
+        p_min_attainable=float(da_res["p_min_attainable"]),
+        design_underpowered_for_alpha=bool(da_res["design_underpowered_for_alpha"]),
+        n_draws_used=int(da_res["n_draws_used"]),
+        mc_se_q=float(da_res["mc_se_q"]),
+        mc_se_lfdr=float(da_res["mc_se_lfdr"]),
+        n_draws_capped=bool(da_res["n_draws_capped"]),
+        reference_weight_share=float(da_res["reference_weight_share"]),
+        alt_reference_lfc_shift=da_res["alt_reference_lfc_shift"],
     )
 
 
@@ -269,11 +483,11 @@ def fit(
     test_intrinsic: bool = False,
     align: str = "auto",
     alpha: float = 0.05,
-    n_draws: int = 1000,
+    n_draws: int | None = None,
     seed: int = 0,
     device: str = "auto",
     block_key: str | None = None,
-    exposure_norm: str = "median_ratio",
+    exposure_norm: str = "auto",
     copy: bool = False,
 ) -> FulcrumResult:
     """
@@ -321,24 +535,35 @@ def fit(
             )
     sample_meta = grouped.first()
     sample_blocks = sample_meta[block_key] if block_key is not None else None
-    X_expr = (adata.layers[layer] if layer is not None else adata.X) if test_intrinsic else None
-    gnames = adata.var_names.to_numpy(dtype=str) if test_intrinsic else None
+    if exposure_norm not in ("auto", "median_ratio", "none"):
+        raise ValueError(f"exposure_norm must be 'auto', 'median_ratio', or 'none', got {exposure_norm!r}")
 
+    X_expr = None
+    gnames = None
+    expr_source = "X"
     eff_exposure_norm = exposure_norm
-    if (
-        test_intrinsic
-        and layer is None
-        and exposure_norm == "median_ratio"
-        and "log1p" in adata.uns
-    ):
-        warnings.warn(
-            "adata.uns['log1p'] indicates adata.X is log-transformed; skipping median-of-ratios "
-            "exposure normalization. State-shift calls on logged input remain confounded by "
-            "sequencing depth; pass raw counts via `layer=` (or include `log_depth` in `design`).",
-            UserWarning,
-            stacklevel=2,
-        )
-        eff_exposure_norm = "none"
+    if test_intrinsic:
+        if layer is not None:
+            if layer not in adata.layers:
+                raise KeyError(f"layer={layer!r} not found in adata.layers ({list(adata.layers.keys())})")
+            X_expr = adata.layers[layer]
+            gnames = adata.var_names.to_numpy(dtype=str)
+            expr_source = f"layers[{layer}]"
+        else:
+            X_expr = adata.X
+            gnames = adata.var_names.to_numpy(dtype=str)
+            expr_source = "X"
+            if exposure_norm == "auto" and "log1p" in adata.uns:
+                eff_exposure_norm = "none"
+                warnings.warn(
+                    "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
+                    "fixed-point exposure normalization. Intrinsic state-shift calls on logged "
+                    "inputs remain confounded by sequencing depth; pass layer='counts' if it "
+                    "holds unlogged raw counts (or include sample-level log_depth in design). "
+                    "Pass exposure_norm='median_ratio' to force scaling if adata.uns['log1p'] is stale.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
     res = fit_arrays(
         Z=Z,
@@ -356,6 +581,7 @@ def fit(
         device=device,
         sample_blocks=sample_blocks,
         exposure_norm=eff_exposure_norm,
+        expression_source=expr_source,
     )
 
     # Write results cleanly into adata.obs and adata.uns when not backed read-only
@@ -382,6 +608,20 @@ def fit(
             "lam_sure": res.lam_sure,
             "tau_comp": res.tau_comp,
             "elapsed_s": res.elapsed_s,
+            "p_min_attainable": res.p_min_attainable,
+            "design_underpowered_for_alpha": res.design_underpowered_for_alpha,
+            "n_draws_used": res.n_draws_used,
+            "mc_se_q": res.mc_se_q,
+            "mc_se_lfdr": res.mc_se_lfdr,
+            "n_draws_capped": res.n_draws_capped,
+            "reference_weight_share": res.reference_weight_share,
+            "alt_reference_lfc_shift": res.alt_reference_lfc_shift,
             "leaf_table": res.leaf_table,
         }
+        if res.intrinsic is not None:
+            adata.uns["fulcrum"]["state_n_draws_used"] = res.intrinsic.n_draws_used
+            adata.uns["fulcrum"]["state_mc_se"] = res.intrinsic.mc_se
+            adata.uns["fulcrum"]["state_n_draws_capped"] = res.intrinsic.n_draws_capped
+            adata.uns["fulcrum"]["expression_source"] = res.intrinsic.expression_source
+            adata.uns["fulcrum"]["exposure_norm_applied"] = res.intrinsic.exposure_norm_applied
     return res
