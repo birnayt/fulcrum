@@ -4,7 +4,33 @@ import math
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import pdist
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from .quantize import QuantizedManifold, _resolve_torch_device
+
+
+def _refine_macro_support(labels: np.ndarray, gram: np.ndarray) -> np.ndarray:
+    """Split published macros only where they span distinct graph components.
+
+    This is the coarsest common refinement of the two partitions. Unmixed
+    macros retain their labels, with new pieces appended after existing IDs.
+    The published heat-trace cut is not reallocated by this refinement.
+    The number of macros may increase, at most to the number of leaves.
+    """
+    n_components, component = connected_components(csr_matrix(gram), directed=False)
+    if n_components == 1:
+        return labels
+    refined = labels.copy()
+    next_label = int(labels.max()) + 1
+    for label in np.unique(labels):
+        ids = np.flatnonzero(labels == label)
+        keep = component[ids[0]]
+        for part in np.unique(component[ids]):
+            if part == keep:
+                continue
+            refined[ids[component[ids] == part]] = next_label
+            next_label += 1
+    return refined
 
 
 def _collect_stats_cuda(Z32: np.ndarray, donor_codes: np.ndarray, cell_macro: np.ndarray, D: int, M_macro: int, torch_dev):
@@ -78,6 +104,8 @@ def normal_bundle_macro_wfr_pullback(
         Z_spec = Z_spec / np.maximum(np.linalg.norm(Z_spec, axis=1, keepdims=True), 1e-12)
         Z_link = linkage(pdist(Z_spec), method="ward")
         leaf_macro = fcluster(Z_link, t=M_macro, criterion="maxclust") - 1
+        leaf_macro = _refine_macro_support(leaf_macro, qm.gram_leaves)
+        M_macro = max(M_macro, int(leaf_macro.max()) + 1)
     else:
         leaf_macro = np.arange(M, dtype=np.int32)
         M_macro = M
