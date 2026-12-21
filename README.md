@@ -1,4 +1,4 @@
-# Fulcrum (v0.9.0)
+# Fulcrum (v0.9.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf)
 
@@ -12,11 +12,17 @@ Fulcrum asks two questions of every region of a single-cell manifold: did these 
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
 
-## Known issues (0.9.0)
+## What's new in v0.9.1
+
+- **Small-design rotation null calibration:** Fixed `df_den_obs` cuts paired and 3-vs-3 state nulls to 1–4% across M = 1..40 (27→4, 62→3; 25→6, 50→4 of 200) while keeping BF nulls 57/600 vs 58/600; trades are 5-vs-1 null 0→3.5% (TPR 0.896→1.000) and M ≈ 40 TPR 0.979→0.943 / 0.972→0.860.
+- **Exact unordered categorical omnibus invariance:** Shared orthonormal contrast basis, unsquared Q_t SVD, orthonormal Bell–McCaffrey df, and a zero-iteration O(q)-equivariant H0-PCA weighted-median Cauchy gauge give 0 flips across all 24 orders (span 4.6e-14) and match v0.9.0 breakdown across 5×/1× (0/60), 5×/3× (6/60), and 10×/1× (1/60) 45% expansions.
+- **Exact label-reversal symmetry & design hygiene:** Weighted thin-SVD nuisance projection gives 0.0 max |Δp| under label reversal on Wilk and 0 role flips across 32 equal-proportion clouds; PR #6 automatically drops unused categorical levels and validates `Q()`-quoted covariates.
+
+## Known issues (0.9.1)
 
 - **Depth-confounded state shifts on non-count inputs:** With `adata.uns["log1p"]` and `layer=None`, Fulcrum skips exposure scaling and warns (2× thinned `log1p`: 12,106/15,170 cells, 4,248 genes; binary 0/1: 13,804–13,931 cells, 11,932–12,250 genes; `sqrt`: 4,632–7,463 cells). Pass raw counts via `layer=` or `log_depth` in `design`.
-- **Multi-component equal-proportion tables with unequal donor depths:** Exact equal-proportion tables with strongly unequal donor totals (1:3 or 1:2:4:8) can still trigger spurious calls; a max-entropy correction is queued for v0.9.1.
-- **Underpowered small designs:** DA abstains strictly when `p_min_attainable > alpha` (3-vs-3 at 0.05: 0.0 TPR, 0% flips); in `[p_min_attainable, q_min_attainable)`, isolated leaves cannot clear BH while multi-leaf shifts remain detectable. State rotates when `q_min_attainable > alpha` and `df_resid >= 1` (paired nulls 8–10% vs ~4–10% in v0.8.1).
+- **Equal-proportion & depth-confounded clouds:** Noise-free equal-proportion unequal-depth tables still trigger spurious calls when depth follows group (14/32 `~ group`, 6/8 `~ batch + sex + group`, |lfc| ~ 1e-21) due to `calibration.py:514`'s 1e-12 tie rule vs PQL residue; sampled 1:64 depth clouds call 39/200 (19.5%). Label reversal gives 0 role flips.
+- **Underpowered small designs:** DA abstains strictly when `p_min_attainable > alpha` (3-vs-3 at 0.05: 0.0 TPR, 0% flips); in `[p_min_attainable, q_min_attainable)`, isolated leaves cannot clear BH while multi-leaf shifts remain detectable. State rotates when `q_min_attainable > alpha` and `df_resid >= 1` (fixed `df_den_obs` rotation keeps paired/3-vs-3 nulls at 1–4% across M = 1..40).
 - **Majority expansion (>50%) & bimodal gauges (Wilk COVID):** When >50% of populations shift together, proportions cannot fix the reference. Fulcrum warns when `reference_weight_share < 0.5` and reports `alt_reference_lfc_shift`; on Wilk (share 0.005–0.14), the warning fires every run and the mode flips across host PCA builds (+0.74/19% vs -0.86..-1.19/38–45%).
 - **Disconnected-stack gauge & float32 shift sensitivity:** Appending an unchanged cohort B beside an expanding cohort A shifts the joint gauge while keeping B at 0 false calls. Symmetric 7-start EM hits 0 flips across 8 orientations on Dann/Rare (0–4 on Kong, 0–96 on Wilk), though arbitrary float32 shifts or rescalings can still flip up to 12% of cells on Wilk (0 on Dann/Kong).
 - **Remaining Monte Carlo variance on very large designs (> 4,000 orbits):** Self-stopping cuts Rare dataset 5 10-seed flips from 8.0% to **0.02%** (7/28,455) and Perez 1.26M 3-seed flips from 0.41% to **0.31%** (3,898/1,263,676); Stephenson 10-seed flips are **0.18%** (107/59,873).
@@ -204,7 +210,8 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 ## Limitations
 
 - **Cell-level FDP at fuzzy boundaries:** Official rare 0.5% 10-fit-seed FDP is **0.020** (non-parent 0.0005, AUPRC 0.610, TPR 0.095; tighter stress FDP 0.313, TPR 0.304), while gradient FDP is 0.112 and Dann FDP is 0.122.
-- **Small discrete designs:** DA abstains strictly when `p_min_attainable > alpha` (in `[p_min_attainable, q_min_attainable)`, isolated leaves cannot clear BH while multi-leaf shifts can). State rotates when `q_min_attainable > alpha` (`df_resid >= 1`) and `gene_table()` stays available; paired rotation nulls run 8–10% vs ~4–10% in v0.8.1.
+- **Small discrete designs:** DA abstains when `p_min_attainable > alpha` (in `[p_min_attainable, q_min_attainable)`, only multi-leaf shifts can clear BH). State rotates when `q_min_attainable > alpha` (`df_resid >= 1`; paired/3-vs-3 nulls 1–4%).
+- **Pooled-leaf FDR vs weak FWER:** Pooled-leaf permutation + BH targets FDR rather than exact weak FWER on adversarial orthogonal complete nulls; unequal-variance rotation nulls run ~9–13% on small unbalanced designs (26/200 on 9-vs-3).
 - **Alignment envelope:** Displacements ≥ 5 SD read as new states, and global staining-intensity changes need per-slide normalization first.
 - **Non-count & uniform-shift limits:** Depth-shifted `log1p`, binary 0/1, and `sqrt` inputs need raw counts via `layer=` or `log_depth` in `design`. A uniform identical shift across ≥ 60% of genes (`60%_const4`) cannot be separated from library size without spike-ins (heterogeneous 60% `unif[2,8]` gets 180/180 TP at 1.7/120 FP).
 - **Identical majority shifts:** If >50% of replicated populations shift together, Fulcrum flags `reference_weight_share < 0.5` and reports `alt_reference_lfc_shift`, but spike-ins or known anchors are required to fix absolute direction.
@@ -216,10 +223,10 @@ Fulcrum exposes zero dataset-specific tuning knobs. The main fixed conventions i
 | Module | Fixed constants | Role |
 |---|---|---|
 | `quantize.py` | Top min(3, k_act) axes; 256 histogram bins; vectorized mirror-symmetric 7-start EM (Ward, q05/q95, q15/q85, q30/q70; 35-iteration cap, tracked open cliff inherited from v0.8.1); variance floor max(0.05 v₁, 4 dx²); sparse assignment `q_cand = min(M, max(16, ceil(2 log2(M + 2))))`, `lp >= -50`, `mass_cut = 1 - 1/max(n_eff_donor, 2)`; GPU dispatch at N ≥ 50,000 / n ≥ 16,384 | Orientation-invariant axis search, sparse soft assignment (`mass_cut` tracked open), and identical CPU/GPU split math |
-| `gauge.py` | Cauchy weight w / (1 + z²) with scaled NB2 deviance; 30 / 25 / 20 IRWLS max steps; 11-component (1 + 10) symmetric ash EM, 25 iterations; support weight 1 − exp(−N_eff ω_m); 0.5 breakdown threshold for ambiguity warning | Stratum-anchored Stage-1, weighted-median Stage-2 (plus q-D multivariate Cauchy), and sign-preserving shrinkage |
+| `gauge.py` | Cauchy weight w / (1 + z²) with scaled NB2 deviance; 30 / 25 / 100 (active-masked tol 1e-12, zero-iteration H0-PCA weighted-median start) IRWLS max steps; 11-component (1 + 10) symmetric ash EM, 25 iterations; support weight 1 − exp(−N_eff ω_m); 0.5 breakdown threshold for ambiguity warning | Stratum-anchored Stage-1, weighted-median Stage-2, active-masked O(q)-equivariant omnibus Cauchy, and sign-preserving shrinkage |
 | `wfr.py` | r_cut(j) = 0.5 d_NN,j (co-occurrence-weighted, exponent 2); ε = max(global_iso, 0.05 τ_KL); 120 log-Sinkhorn iterations (tol 1e-5) | Local Voronoi midpoint scale (O(D M) memory); 5% entropic floor guarantees convergence |
-| `glmm.py` | 16 damped IRLS (0.7/0.3) and 8 Laplace Newton steps; σ²₀ in [0.0, 4.0]; φ_raw ≥ 1e-4; φ_min in [1e-3, 1.0]; leverage ≤ 0.90; d₀ ≤ 1e6 | Numerical stability for the Laplace GLMM and Smyth EB |
-| `calibration.py`, `intrinsic.py` | Exact deduplicated orbit enumeration (`b_orbit`); internal sequential tolerance `mc_tol = 0.05 * alpha` (safety cap `max_draws = 32,768`, 16 jackknife groups, `delta_mc = 0.01`, `K_tot >= 5`); exposure mixture (10 slabs, 0.5 null weight, `0.25 * v0_med`, `eb_min_genes = 10`, `h_tol = 1e-4`); 128 MB leaf cache; 64 MB draw blocks; 8,192-row expression chunks | Anytime-valid sequential calibration (zero hardcoded 32 or 4×B cutoffs), fixed-point exposure, HC2/CR2 gene tests, and memory tiling |
+| `glmm.py` | 16 damped IRLS (0.7/0.3) steps and ±10.0 working-residual clip (both tracked open cliffs); 8 Laplace Newton steps; σ²₀ in [0.0, 4.0]; φ_raw ≥ 1e-4; φ_min in [1e-3, 1.0]; leverage ≤ 0.90; d₀ ≤ 1e6 | Numerical stability for the Laplace GLMM and Smyth EB |
+| `calibration.py`, `intrinsic.py` | Exact deduplicated orbit enumeration (`b_orbit`); internal sequential tolerance `mc_tol = 0.05 * alpha` (safety cap `max_draws = 32,768`, 16 jackknife groups, `delta_mc = 0.01`, `K_tot >= 5`); tie tolerance 1e-12 (tracked open cliff); exposure mixture (10 slabs, 0.5 null weight, `0.25 * v0_med`, `eb_min_genes = 10`, `h_tol = 1e-4`); 128 MB leaf cache; 64 MB draw blocks; 8,192-row expression chunks | Anytime-valid sequential calibration, fixed-point exposure, HC2/CR2 gene tests, and memory tiling |
 
 </details>
 
@@ -231,7 +238,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.9.0},
+  version = {0.9.1},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

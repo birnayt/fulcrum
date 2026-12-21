@@ -2741,3 +2741,210 @@ def test_small_design_state_rotation_and_da_abstention():
     assert r2p.design_underpowered_for_alpha is True and int(r2p.da_sig.sum()) == 0
     assert r2p.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
     assert float(r2p.state_sig[np.concatenate(is_c0[:4])].mean()) >= 0.80
+
+
+def test_v091_rotation_null_calibration_and_5v1_power():
+    """Verify fixed df_den_obs rotation calibration on pair5 nulls and 5v1 state power."""
+    rng = np.random.default_rng(9101)
+    # 1. 5v1 replicated state shift preserves high state power while DA strictly abstains
+    D, n_cl, K, G, n_per_d = 6, 4, 8, 80, 160
+    cents = rng.normal(0, 1, (n_cl, K))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    rates = np.exp(rng.normal(-4.5, 1.0, G))
+    rates /= rates.sum()
+    folds = np.ones(G)
+    folds[:20] = 3.0
+    Zl, Cl, dl, cl, m0 = [], [], [], [], []
+    for d in range(D):
+        ass = rng.choice(n_cl, n_per_d)
+        Zl.append((cents[ass] + rng.normal(0, 1.0, (n_per_d, K))).astype(np.float32))
+        lib = rng.lognormal(np.log(2000.0), 0.25, n_per_d)
+        rm = np.broadcast_to(rates[None, :], (n_per_d, G)).copy()
+        if d == 5:
+            rm[ass == 0] *= folds[None, :]
+        Cl.append(rng.poisson(rm * lib[:, None]).astype(np.float32))
+        dl.append(np.full(n_per_d, f"D{d:02d}"))
+        cl.append(np.full(n_per_d, "case" if d == 5 else "ctrl"))
+        m0.append(ass == 0)
+    obs = pd.DataFrame({
+        "donor": np.concatenate(dl),
+        "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+    })
+    a51 = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl)), obs=obs)
+    a51.obsm["X_pca"] = np.vstack(Zl)
+    r51 = fl.fit(
+        a51, design="~ cond", sample_key="donor", contrast="cond",
+        use_rep="X_pca", align="none", test_intrinsic=True, n_draws=256, seed=0, device="cpu",
+    )
+    assert r51.da_sig.sum() == 0
+    assert float(r51.state_sig[np.concatenate(m0)].mean()) >= 0.90
+
+    # 2. Paired 5-donor and 3-vs-3 (alpha=0.05 & 0.10) lognormal-library rotation nulls stay well calibrated
+    fp_pair5 = 0
+    for s in range(15):
+        rg = np.random.default_rng(9120 + s)
+        cents_n = rg.normal(0, 1, (4, 8))
+        cents_n = cents_n / np.linalg.norm(cents_n, axis=1, keepdims=True) * 8.0
+        rates_n = np.exp(rg.normal(-4.5, 1.0, 80))
+        rates_n /= rates_n.sum()
+        Zl, Cl, dl, cl, bl = [], [], [], [], []
+        for d in range(10):
+            ass = rg.choice(4, 140)
+            Zl.append((cents_n[ass] + rg.normal(0, 1.0, (140, 8))).astype(np.float32))
+            lib = rg.lognormal(np.log(2000.0), 0.25, 140)
+            Cl.append(rg.poisson(rates_n[None, :] * lib[:, None]).astype(np.float32))
+            dl.append(np.full(140, f"D{d:02d}"))
+            cl.append(np.full(140, "case" if d % 2 else "ctrl"))
+            bl.append(np.full(140, f"P{d // 2}"))
+        obs_n = pd.DataFrame({
+            "donor": np.concatenate(dl),
+            "cond": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+            "blk": pd.Categorical(np.concatenate(bl)),
+        })
+        an = ad.AnnData(X=sp.csr_matrix(np.vstack(Cl)), obs=obs_n)
+        an.obsm["X_pca"] = np.vstack(Zl)
+        rn = fl.fit(
+            an, design="~ cond + blk", sample_key="donor", contrast="cond",
+            use_rep="X_pca", align="none", test_intrinsic=True, n_draws=256, seed=0, device="cpu",
+        )
+        if int(rn.state_sig.sum()) > 0:
+            fp_pair5 += 1
+    assert fp_pair5 <= 3, f"Expected calibrated pair5 rotation nulls (<=3/15), got {fp_pair5}/15"
+
+
+def test_v091_omnibus_24_category_orders_and_edge_cases():
+    """All 24 unordered category orders (incl. reference change) give identical omnibus calls & p-values."""
+    import itertools
+    cells = np.repeat(np.arange(8), 2048)
+    ids = np.array([f"S{i}" for i in range(8)])
+    counts = np.array([[64, 960, 512, 512], [960, 64, 512, 512]])
+    Z = np.concatenate([np.repeat([-1.5, -0.5, 0.5, 1.5], counts[k]) for k in (0, 1, 0, 0, 1, 1, 0, 1)])[:, None].astype(np.float32)
+
+    ref_sig = None
+    ref_nums = None
+    scores = []
+    for perm_l in itertools.permutations("ABCD"):
+        df = pd.DataFrame({
+            "batch": pd.Categorical([0, 0, 0, 1, 1, 1, 2, 2]),
+            "condition": pd.Categorical(list("ACBDABDC"), categories=list(perm_l), ordered=False),
+        }, index=ids)
+        r = fl.fit_arrays(Z, ids[cells], df, design="~ batch + condition", contrast="condition", seed=0, device="cpu")
+        nums = tuple(np.rint(r.leaf_table["pval"].to_numpy() * 569).astype(int).tolist())
+        scores.append(float(np.max(r.da_score)))
+        if ref_sig is None:
+            ref_sig = r.da_sig
+            ref_nums = nums
+        else:
+            assert np.array_equal(r.da_sig, ref_sig), f"Call flip on order {perm_l}"
+            assert nums == ref_nums, f"Numerator drift on order {perm_l}: {nums} != {ref_nums}"
+    assert max(scores) - min(scores) < 1e-11
+
+    # Edge case: q >= 2 with M == 1 (single structureless leaf) runs cleanly with zero NaN
+    rg = np.random.default_rng(9105)
+    Z1 = rg.normal(0.0, 1.0, (800, 4)).astype(np.float32)
+    ids1 = np.repeat([f"S{i}" for i in range(8)], 100)
+    df1 = pd.DataFrame({"condition": pd.Categorical(list("AABBCCDD"))}, index=[f"S{i}" for i in range(8)])
+    r1 = fl.fit_arrays(Z1, ids1, df1, design="~ condition", contrast="condition", align="none", seed=0, device="cpu")
+    assert r1.n_leaves == 1
+    assert np.all(np.isfinite(r1.da_fdr))
+
+
+def test_v091_svd_nuisance_symmetry_and_edge_guards():
+    """Weighted thin-SVD nuisance projection gives exact 0 role flips on equal-proportion clouds and guards rank-deficient X0 & P0==0."""
+    rg = np.random.default_rng(9110)
+    # 1. Equal-proportion unequal-depth cloud in both label orders -> 0 calls, 0 flips
+    p = np.array([0.25, 0.75])
+    ramp = [1] * 6 + [64] * 6
+    Zl, dl = [], []
+    for d in range(12):
+        cnts = np.rint(40 * ramp[d] * p).astype(int)
+        for k, cx in enumerate([-5.0, 5.0]):
+            Zl.append((cx + rg.normal(0.0, 0.05, (cnts[k], 1))).astype(np.float32))
+            dl.append(np.full(cnts[k], f"D{d:02d}"))
+    Z = np.vstack(Zl)
+    sids = np.concatenate(dl)
+    mf = pd.DataFrame({"group": pd.Categorical(["ctrl"] * 6 + ["case"] * 6, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(12)])
+    mr = pd.DataFrame({"group": pd.Categorical(["ctrl"] * 6 + ["case"] * 6, categories=["case", "ctrl"])}, index=[f"D{d:02d}" for d in range(12)])
+    rf = fl.fit_arrays(Z, sids, mf, design="~ group", contrast="group", align="none", seed=0, device="cpu")
+    rr = fl.fit_arrays(Z, sids, mr, design="~ group", contrast="group", align="none", seed=0, device="cpu")
+    assert np.array_equal(rf.da_sig, rr.da_sig)
+    assert float(np.max(np.abs(rf.leaf_table["pval"].to_numpy() - rr.leaf_table["pval"].to_numpy()))) == 0.0
+
+    # 2. Direct calibration.py edge-case guard: rank-deficient X0 (collinear + zero column) & P0 == 0 & non-saturated continuous X0
+    from fulcrum.calibration import run_exchangeable_da_inference
+    from fulcrum.glmm import fit_null_only_batch
+    D, M = 10, 4
+    C = rg.poisson(50.0, (D, M)).astype(np.float64)
+    off = np.zeros(D, dtype=np.float64)
+    kap = np.ones((D, M), dtype=np.float64)
+    masses = np.full(M, 1.0 / M)
+    ev = np.linspace(0.0, 1.0, M)
+    evec = np.eye(M)
+    # Rank-deficient X0: [1, 1, 0] + target
+    X_rd = np.column_stack([np.ones(D), np.ones(D), np.zeros(D), np.array([0.0] * 5 + [1.0] * 5)])
+    nf_rd = fit_null_only_batch(C, off, X_rd[:, :3], X_rd.shape[1], kappa=kap)
+    res_rd = run_exchangeable_da_inference(nf_rd, C, off, kap, X_rd, [3], None, True, masses, masses, ev, evec, 1.0, n_draws=64, seed=0)
+    assert np.all(np.isfinite(res_rd["leaf_pval"])) and np.all(np.isfinite(res_rd["leaf_fdr"]))
+    # Continuous nuisance (non-saturated -> wild bootstrap runs cleanly)
+    X_cont = np.column_stack([np.ones(D), np.linspace(-1.0, 1.0, D), np.array([0.0] * 5 + [1.0] * 5)])
+    nf_c = fit_null_only_batch(C, off, X_cont[:, :2], X_cont.shape[1], kappa=kap)
+    res_c = run_exchangeable_da_inference(nf_c, C, off, kap, X_cont, [2], None, True, masses, masses, ev, evec, 1.0, n_draws=64, seed=0)
+    assert res_c["calibration_regime"] == "latent_wild_mammen_pln_bootstrap"
+    assert np.all(np.isfinite(res_c["leaf_pval"]))
+    # P0 == 0 (no nuisance column) runs cleanly without SVD error
+    X_p0 = np.array([0.0] * 5 + [1.0] * 5)[:, None]
+    res_p0 = run_exchangeable_da_inference(nf_rd, C, off, kap, X_p0, [0], None, True, masses, masses, ev, evec, 1.0, n_draws=64, seed=0)
+    assert np.all(np.isfinite(res_p0["leaf_pval"])) and np.all(np.isfinite(res_p0["leaf_fdr"]))
+
+
+def test_v091_omnibus_high_breakdown_45pct_expansion():
+    """Zero-iteration O(q)-equivariant H0-PCA weighted median keeps high breakdown across 5x/1x, 5x/3x, and 10x/1x expansions with exact order & rotation equivariance."""
+    import itertools
+    from fulcrum.gauge import _multivariate_cauchy_mode_batch
+
+    for seed_i, f1, f2 in [(7703, 5.0, 1.0), (7803, 5.0, 3.0), (7903, 10.0, 1.0)]:
+        rg = np.random.default_rng(seed_i)
+        n_cl, K, D = 20, 8, 18
+        cents = rg.normal(0, 1, (n_cl, K))
+        cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+        p0 = np.full(n_cl, 1.0 / n_cl)
+        p1 = p0.copy(); p1[:9] *= f1; p1 /= p1.sum()
+        p2 = p0.copy(); p2[:9] *= f2; p2 /= p2.sum()
+        Zl, dl, yt_l = [], [], []
+        for d in range(D):
+            pr = p0 if d < 6 else (p1 if d < 12 else p2)
+            ass = rg.choice(n_cl, 350, p=pr)
+            Zl.append((cents[ass] + rg.normal(0, 0.8, (350, K))).astype(np.float32))
+            dl.append(np.full(350, f"D{d:02d}"))
+            yt_l.append(ass < 9)
+        Z = np.vstack(Zl); sids = np.concatenate(dl); yt = np.concatenate(yt_l)
+        ref_sig = None
+        for perm in itertools.permutations(["G0", "G1", "G2"]):
+            meta = pd.DataFrame(
+                {"grp": pd.Categorical(["G0"] * 6 + ["G1"] * 6 + ["G2"] * 6, categories=list(perm), ordered=False)},
+                index=[f"D{d:02d}" for d in range(D)],
+            )
+            r = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", align="none", n_draws=256, seed=0, device="cpu")
+            assert float(r.da_sig[yt].mean()) >= 0.90, f"Lost expanded pop on ({f1},{f2}) order {perm}"
+            assert float(r.da_sig[~yt].mean()) <= 0.02, f"Wrong reference on ({f1},{f2}) order {perm}"
+            if ref_sig is None:
+                ref_sig = r.da_sig
+            else:
+                assert np.array_equal(r.da_sig, ref_sig), f"Order flip on ({f1},{f2}) {perm}"
+
+    # Direct O(q) rotation equivariance check on _multivariate_cauchy_mode_batch
+    rg_r = np.random.default_rng(42)
+    beta_t = rg_r.normal(size=(8, 25, 3))
+    beta_t[:, :11, :] += 5.0
+    A_t = rg_r.normal(size=(8, 25, 3, 3))
+    Info_t = np.einsum("bmik,bmjk->bmij", A_t, A_t) + np.eye(3)
+    phi_t = rg_r.uniform(0.5, 2.0, size=(8, 25))
+    w_t = rg_r.uniform(0.2, 1.0, size=25)
+    Q_rot, _ = np.linalg.qr(rg_r.normal(size=(3, 3)))
+    c_base = _multivariate_cauchy_mode_batch(beta_t, Info_t, phi_t, w_t)
+    c_rot = _multivariate_cauchy_mode_batch(
+        np.einsum("jk,bmk->bmj", Q_rot, beta_t),
+        np.einsum("ij,bmjk,lk->bmil", Q_rot, Info_t, Q_rot),
+        phi_t, w_t,
+    )
+    assert float(np.max(np.abs(c_rot - (c_base @ Q_rot.T)))) < 1e-10

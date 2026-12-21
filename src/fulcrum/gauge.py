@@ -198,44 +198,108 @@ def _cauchy_mode_batch(beta: np.ndarray, se: np.ndarray, w: np.ndarray) -> np.nd
     return c
 
 
+def _multivariate_cauchy_mode_residual_batch(
+    Info_phi: np.ndarray,      # (B, M, r_q, r_q): T_w^T T_w / phi_post
+    Tf_phi: np.ndarray,        # (B, M, r_q): T_w^T f0 / phi_post
+    f0_norm2_phi: np.ndarray,  # (B, M): ||f0||^2 / phi_post
+    w: np.ndarray,             # (M,)
+    q_dof: float | None = None,
+) -> np.ndarray:
+    """Active-masked O(q)-equivariant residual-form multivariate Cauchy MLE (B, r_q).
+
+    Initializes with zero iteration cap from the exact O(q)-equivariant symmetric weighted median
+    along the H0-whitened principal axes of the per-leaf estimates (rank-based 50% breakdown with
+    zero internal-scatter bias and exact eigenvector sign-flip invariance), then polishes in exact
+    residual form without inverting Info_mat.
+    """
+    B, M, r_q, _ = Info_phi.shape
+    if M == 0 or r_q == 0:
+        return np.zeros((B, r_q), dtype=np.float64)
+    q_eff = float(r_q) if q_dof is None else float(q_dof)
+    w_n = w / max(float(np.sum(w)), 1e-12)
+    eye_q = np.eye(r_q, dtype=np.float64)[None, :, :]
+
+    # 1. Zero-iteration O(q)-equivariant H0-whitened principal-axis weighted median start (50% rank breakdown)
+    H0 = np.einsum("m,bmjk->bjk", w_n, Info_phi, optimize=True)
+    tr0 = np.maximum(np.trace(H0, axis1=1, axis2=2) / float(r_q), 1e-12)
+    H0_sym = 0.5 * (H0 + np.swapaxes(H0, 1, 2)) + (1e-12 * tr0)[:, None, None] * eye_q
+    eval_h, evec_h = np.linalg.eigh(H0_sym)
+    eval_h = np.maximum(eval_h, 1e-15 * tr0[:, None])
+    sqrt_h = np.sqrt(eval_h)
+    inv_sqrt_h = 1.0 / sqrt_h
+
+    tr_m = np.maximum(np.trace(Info_phi, axis1=2, axis2=3) / float(r_q), 1e-12)
+    b_leaf = np.linalg.solve(
+        Info_phi + (1e-8 * tr_m)[:, :, None, None] * eye_q[:, None, :, :],
+        Tf_phi[:, :, :, None],
+    )[:, :, :, 0]
+    u = np.einsum("bmj,bjk,bk->bmk", b_leaf, evec_h, sqrt_h, optimize=True)
+    u_mean = np.einsum("m,bmj->bj", w_n, u, optimize=True)
+    uc = u - u_mean[:, None, :]
+    cov_u = np.einsum("m,bmj,bmk->bjk", w_n, uc, uc, optimize=True)
+    _, V = np.linalg.eigh(0.5 * (cov_u + np.swapaxes(cov_u, 1, 2)))
+    proj = np.einsum("bmj,bjk->bmk", u, V, optimize=True)
+
+    # Exact symmetric midpoint weighted median along each principal axis (strictly odd under sign flip v -> -v)
+    ord_p = np.argsort(proj, axis=1)
+    p_sorted = np.take_along_axis(proj, ord_p, axis=1)
+    w_sorted = w_n[ord_p]
+    cs_fwd = np.cumsum(w_sorted, axis=1)
+    cs_rev = np.cumsum(w_sorted[:, ::-1, :], axis=1)[:, ::-1, :]
+    i_lo = np.argmax(cs_fwd >= 0.5, axis=1)
+    i_hi = (M - 1) - np.argmax(cs_rev[:, ::-1, :] >= 0.5, axis=1)
+    med_p = 0.5 * (
+        np.take_along_axis(p_sorted, i_lo[:, None, :], axis=1)[:, 0, :]
+        + np.take_along_axis(p_sorted, i_hi[:, None, :], axis=1)[:, 0, :]
+    )
+    u_med = np.einsum("bjk,bk->bj", V, med_p, optimize=True)
+    c = -np.einsum("bjk,bk,bk->bj", evec_h, inv_sqrt_h, u_med, optimize=True)
+
+    # 2. Active-masked O(q)-equivariant residual-form Cauchy IRLS polish (100-step ceiling, tol=1e-12)
+    active = np.ones(B, dtype=bool)
+    for _ in range(100):
+        ia = np.flatnonzero(active)
+        if ia.size == 0:
+            break
+        ca = c[ia]
+        Info_a = Info_phi[ia]
+        Tf_a = Tf_phi[ia]
+        f02_a = f0_norm2_phi[ia]
+        Ic = np.einsum("bmjk,bk->bmj", Info_a, ca, optimize=True)
+        d2 = np.maximum(
+            f02_a
+            + 2.0 * np.einsum("bmj,bj->bm", Tf_a, ca, optimize=True)
+            + np.einsum("bmj,bj->bm", Ic, ca, optimize=True),
+            0.0,
+        )
+        wt = w_n[None, :] * ((q_eff + 1.0) / (1.0 + d2))
+        H = np.einsum("bm,bmjk->bjk", wt, Info_a, optimize=True)
+        tr_h = np.maximum(np.trace(H, axis1=1, axis2=2) / float(r_q), 1e-12)
+        rhs = -np.einsum("bm,bmj->bj", wt, Tf_a + Ic, optimize=True)
+        step = np.linalg.solve(H + (1e-15 * tr_h)[:, None, None] * eye_q, rhs[:, :, None])[:, :, 0]
+        ca_new = ca + step
+        c[ia] = ca_new
+        done = np.max(np.abs(step), axis=1) < 1e-12 * np.maximum(1.0, np.max(np.abs(ca_new), axis=1))
+        if np.any(done):
+            active[ia[done]] = False
+    return c
+
+
 def _multivariate_cauchy_mode_batch(
     beta_vec: np.ndarray,   # (B, M, q)
     Info_mat: np.ndarray,   # (B, M, q, q)
     phi_post: np.ndarray,   # (B, M)
     w: np.ndarray,          # (M,)
 ) -> np.ndarray:
-    """Vectorized q-dimensional multivariate Cauchy MLE for omnibus Stage-2 compositional gauge (B, q)."""
+    """Vectorized q-dimensional multivariate Cauchy MLE (B, q), delegating to the residual-form solver."""
     B, M, q = beta_vec.shape
     if M == 0:
         return np.zeros((B, q), dtype=np.float64)
-    w_n = w / max(float(np.sum(w)), 1e-12)
-    Sigma_inv = Info_mat / np.maximum(phi_post, 1e-8)[:, :, None, None]  # (B, M, q, q)
-
-    # Coordinatewise weighted median initialization
-    c = np.empty((B, q), dtype=np.float64)
-    for j in range(q):
-        bj = beta_vec[:, :, j]
-        order = np.argsort(bj, axis=1)
-        b_s = np.take_along_axis(bj, order, axis=1)
-        cw = np.cumsum(w_n[order], axis=1)
-        med_idx = np.clip(np.sum(cw < 0.5 * cw[:, -1:], axis=1), 0, M - 1)
-        c[:, j] = -b_s[np.arange(B), med_idx]
-
-    eye_q = np.eye(q, dtype=np.float64)[None, :, :]
-    for _ in range(20):
-        x = beta_vec + c[:, None, :]
-        d2 = np.maximum(np.einsum("bmj,bmjk,bmk->bm", x, Sigma_inv, x, optimize=True), 0.0)
-        eta = (float(q) + 1.0) / (1.0 + d2)
-        wt = w_n[None, :] * eta
-        H = np.einsum("bm,bmjk->bjk", wt, Sigma_inv, optimize=True)
-        tr_h = np.maximum(np.trace(H, axis1=1, axis2=2) / float(q), 1e-12)
-        rhs = -np.einsum("bm,bmjk,bmk->bj", wt, Sigma_inv, x, optimize=True)
-        c_new = c + np.linalg.solve(H + (1e-8 * tr_h)[:, None, None] * eye_q, rhs[:, :, None])[:, :, 0]
-        if float(np.max(np.abs(c_new - c))) < 1e-6:
-            c = c_new
-            break
-        c = c_new
-    return c
+    inv_phi = 1.0 / np.maximum(phi_post, 1e-8)
+    Info_phi = Info_mat * inv_phi[:, :, None, None]
+    Tf_phi = np.einsum("bmjk,bmk->bmj", Info_phi, beta_vec, optimize=True)
+    f0_norm2_phi = np.maximum(np.einsum("bmj,bmj->bm", beta_vec, Tf_phi, optimize=True), 0.0)
+    return _multivariate_cauchy_mode_residual_batch(Info_phi, Tf_phi, f0_norm2_phi, w, q_dof=float(q))
 
 
 def stage2_asymmetric_eb_gauge_batch(

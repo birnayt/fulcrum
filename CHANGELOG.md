@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.9.1 (2026-12-20)
+
+- **Small-design rotation null calibration (`intrinsic.py`):** Langsrud rotation now evaluates null draws at the leaf's fixed `df_den_obs` instead of per-draw `df_den(U_rot)`. Paired 5-donor nulls drop 27→4/200 (`M ≈ 4`) and 62→3/200 (`M ≈ 41`), 3-vs-3 drops 25→6/200 and 50→4/200 (`M ≈ 39`), and 3-vs-3 at α=0.10 drops 37→11/200 (1–4% across fresh seeds).
+- **Rotation power & calibration trades:** 5-vs-1 state TPR rises 0.896→1.000 while its null moves 0→7/200 (3.5% on seed bank, 4.5–7% on fresh seeds); Behrens–Fisher heteroscedastic nulls stay 57/600 vs 58/600. At `M ≈ 39–41`, removing false-positive inflation lowers signal TPR 0.979→0.943 (paired) and 0.972→0.860 (3-vs-3); Kang/Hagai are bit-identical.
+- **Orthonormal omnibus invariance & high breakdown (`calibration.py`, `gauge.py`):** Replaced `inv(Info_mat + 1e-7 tr I)` and `W0`-squared Bell–McCaffrey `df` with a shared orthonormal contrast basis, unsquared `Q_t` SVD, orthonormal `df_BM`, and a zero-iteration O(q)-equivariant H0-whitened principal-axis weighted-median start + active-masked Cauchy IRLS gauge (100-step ceiling, tol 1e-12; O(q) error 7.2e-13). All 24 unordered 4-level orders (incl. `ABCD` vs `DCBA`) match with 0 flips (span 4.6e-14 vs 9.8e-4), matching v0.9.0 breakdown on 45% (9/20) expansions: 5×/1× 0/60 (TPR 0.984), 5×/3× 6/60 (TPR 0.885), and 10×/1× 1/60 (TPR 0.972).
+- **Exact weighted thin-SVD nuisance projection (`calibration.py`):** Replaced the non-idempotent `1e-7 * max(tr/P0, 1.0)` ridge with exact weighted thin-SVD (`U0_w`), restoring exact 0.0 label-reversal p-value symmetry (Wilk max |Δp| 2.9e-6 → 0.0, equal-proportion clouds 239,640 → 0 role flips) with 0 call changes on Dann, Wilk, Kong, Kang, and Hagai; depth-aligned exact clouds remain 14/32 (`~ group`) and 6/8 (`~ batch + sex + group`) due to `calibration.py:514` (tracked open cliff).
+- **Runtime parity (5 interleaved reps on same host):** Perez 256-draw solver stays within spread (~28–29 s), Kang full DA+state stays within spread (~11.8 s), Kang DA-only is within spread (~3.8–4.1 s), and 24-donor 4-level omnibus is within ~5–10% of v0.9.0.
+- **Design formula hygiene (PR #6):** Automatically drop unused categorical levels before design-matrix construction and validate `Q()`-quoted covariates in `api.py`.
+- **Constant-cliff inventory (10 open rows):** Removed `calibration.py`'s `max(tr/P0, 1.0)` ridge; added `glmm.py:465` (±10.0 clip), `glmm.py:462` (16-step PQL cap), and `calibration.py:514` (1e-12 tie rule: flat on real cohorts, binding on noise-free depth-aligned exact-proportion tables).
+
 ## v0.9.0 (2026-12-20)
 
 - **Fixed single-leaf donor-ramp false positives (`gauge.py`, `calibration.py`):** Removed the `M <= 1` bypass on Cauchy common-shift centering and added safe `M == 0` / zero-SE guards. All 12/12 structureless Gaussian donor ramps (1.2k, 12k, 60k; scalar and omnibus; forward and reverse) drop to **0 false calls** (`|da_lfc| = 0.0`, `min_fdr = 1.0`).

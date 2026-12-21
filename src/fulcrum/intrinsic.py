@@ -1026,12 +1026,15 @@ def _eval_leaf_null_batch(
             v_pool_b = np.maximum(ss_tot - ss_c_b, 1e-12 * ss_tot) / df_m
             v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
             F_b = ss_c_b / v_eff_b
-            df_den_b = np.ones(len(U_b), dtype=np.float64)
-            if np.any(good_h):
-                df_den_b[good_h] = _satterthwaite_df_unblocked(
-                    Q0, h0_d, U_b[good_h, :, None], d_b[good_h], om_n, df_m
-                )
-            out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, df_den_b * p_eff_m)
+            if use_perm:
+                df_den_b = np.ones(len(U_b), dtype=np.float64)
+                if np.any(good_h):
+                    df_den_b[good_h] = _satterthwaite_df_unblocked(
+                        Q0, h0_d, U_b[good_h, :, None], d_b[good_h], om_n, df_m
+                    )
+                out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, df_den_b * p_eff_m)
+            else:
+                out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, ctx["df_den_obs"] * p_eff_m)
         return out
 
     # General multi-DoF (q >= 2) or block-clustered HC2 null draws
@@ -1079,7 +1082,8 @@ def _eval_leaf_null_batch(
             F_bi, _, df_den_bi, _ = _hc2_stat_from_U_impl(
                 Ub_q, G_sub, diag_G, Q0, h0_d, r0, q, df_m, ss_tot, om_n, G_loc, b_loc
             )
-            out[bi] = float(-f_dist.logsf(max(F_bi, 0.0), d1_m, df_den_bi * p_eff_m))
+            df_use = df_den_bi if use_perm else ctx["df_den_obs"]
+            out[bi] = float(-f_dist.logsf(max(F_bi, 0.0), d1_m, df_use * p_eff_m))
     return out
 
 
@@ -1406,6 +1410,7 @@ def test_intrinsic_state_shift(
             "p_eff_m": p_eff_m,
             "U_xp": U_xp,
             "hc2_ok_obs": hc2_ok_obs,
+            "df_den_obs": df_den_obs,
             "om_n": om_n,
             "r0": r0,
             "G_loc": G_loc,
