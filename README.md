@@ -12,6 +12,13 @@ Fulcrum asks two questions of every region of a single-cell manifold: did these 
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
 
+Unordered categorical omnibus targets use sorted target levels for reproducible
+floating-point coding. This can change the displayed target design-column names
+relative to category storage order. Ordered factors, scalar and explicit linear
+contrasts, nuisance-factor references, and explicit Patsy reference/level choices
+retain their requested meaning. This does not claim invariance to every possible
+contrast coding or cure all floating-point permutation ties.
+
 ## What's new in v0.10.0
 
 - **EB-shrunk `da_score`:** Default `da_score` is now `|da_lfc|` (`q = 1`) and inverse-free `O(q)`-invariant `||P @ (shrink * u_m)||_2 / ln 2` (`q >= 2`); `-log10(p)` stays in `da_neglog10_p` (`da_sig` unchanged). Lifts Dann AUPRC 0.815 → **0.898**, Rare 0.610 → **0.649**, and 36-scenario mean 0.678 → **0.730** (3-vs-3: 0.836 → **0.946**), span 4.4e-15.

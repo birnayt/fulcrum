@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import math
+import ast
 import numpy as np
 import pandas as pd
 import patsy
@@ -211,6 +212,44 @@ def build_design_matrix(
 
     target_set = set(target_cols)
     target_is_cat = all(col_is_cat[j] for j in target_cols)
+
+    if target_is_cat and len(target_cols) > 1:
+        # An unordered nominal omnibus hypothesis does not choose a reference
+        # category. Give Patsy a canonical coding so equivalent user category
+        # orders also have identical floating-point designs and permutation
+        # ties. Scalar and explicit linear contrasts retain their requested
+        # reference coding; ordered factors retain their declared order.
+        # Canonicalize only covariates belonging to the tested term. Changing
+        # a nuisance factor's reference in an interaction model would change
+        # the main-effect hypothesis, not merely its floating-point coding.
+        target_names = set()
+        for term in dinfo.terms:
+            sl = dinfo.term_name_slices[term.name()]
+            if not any(j in target_set for j in range(sl.start, sl.stop)):
+                continue
+            for factor in term.factors:
+                for node in ast.walk(ast.parse(factor.name(), mode="eval")):
+                    if isinstance(node, ast.Name) and node.id in meta.columns:
+                        target_names.add(node.id)
+                    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                          and node.func.id == "Q" and len(node.args) == 1
+                          and isinstance(node.args[0], ast.Constant)
+                          and node.args[0].value in meta.columns):
+                        target_names.add(node.args[0].value)
+        changed = False
+        for name in target_names:
+            value = meta[name]
+            if isinstance(value.dtype, pd.CategoricalDtype) and not value.cat.ordered:
+                categories = list(value.cat.categories)
+                try:
+                    canonical = sorted(categories)
+                except TypeError:
+                    canonical = sorted(categories, key=lambda x: (type(x).__module__, type(x).__qualname__, repr(x)))
+                if categories != canonical:
+                    meta[name] = value.cat.reorder_categories(canonical)
+                    changed = True
+        if changed:
+            return build_design_matrix(meta, design, contrast)
 
     nuis_terms = [
         name for name, sl in dinfo.term_name_slices.items()
