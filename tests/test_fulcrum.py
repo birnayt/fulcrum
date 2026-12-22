@@ -2812,8 +2812,9 @@ def test_v091_rotation_null_calibration_and_5v1_power():
 
 
 def test_v091_omnibus_24_category_orders_and_edge_cases():
-    """All 24 unordered category orders (incl. reference change) give identical omnibus calls & p-values."""
+    """All 24 unordered category orders and distinct Treatment references give identical omnibus calls & p-values."""
     import itertools
+    from fulcrum.glmm import build_design_matrix
     cells = np.repeat(np.arange(8), 2048)
     ids = np.array([f"S{i}" for i in range(8)])
     counts = np.array([[64, 960, 512, 512], [960, 64, 512, 512]])
@@ -2836,6 +2837,22 @@ def test_v091_omnibus_24_category_orders_and_edge_cases():
         else:
             assert np.array_equal(r.da_sig, ref_sig), f"Call flip on order {perm_l}"
             assert nums == ref_nums, f"Numerator drift on order {perm_l}: {nums} != {ref_nums}"
+    # Exercise the orthogonal omnibus kernel on genuinely distinct design codings too
+    df_ref = pd.DataFrame({
+        "batch": pd.Categorical([0, 0, 0, 1, 1, 1, 2, 2]),
+        "condition": pd.Categorical(list("ACBDABDC"), categories=list("ABCD"), ordered=False),
+    }, index=ids)
+    seen_codings = set()
+    for ref_lvl in "ABCD":
+        d_expr = f"~ batch + C(condition, Treatment(reference={ref_lvl!r}))"
+        x_cod = build_design_matrix(df_ref, d_expr, "condition")[0]
+        seen_codings.add(x_cod.tobytes())
+        r = fl.fit_arrays(Z, ids[cells], df_ref, design=d_expr, contrast="condition", seed=0, device="cpu")
+        nums = tuple(np.rint(r.leaf_table["pval"].to_numpy() * 569).astype(int).tolist())
+        scores.append(float(np.max(r.da_score)))
+        assert np.array_equal(r.da_sig, ref_sig), f"Call flip on Treatment(reference={ref_lvl!r})"
+        assert nums == ref_nums, f"Numerator drift on Treatment(reference={ref_lvl!r}): {nums} != {ref_nums}"
+    assert len(seen_codings) == 4
     assert max(scores) - min(scores) < 1e-11
 
     # Edge case: q >= 2 with M == 1 (single structureless leaf) runs cleanly with zero NaN
@@ -2930,6 +2947,21 @@ def test_v091_omnibus_high_breakdown_45pct_expansion():
                 ref_sig = r.da_sig
             else:
                 assert np.array_equal(r.da_sig, ref_sig), f"Order flip on ({f1},{f2}) {perm}"
+        # Also exercise distinct Treatment(reference=...) codings directly
+        from fulcrum.glmm import build_design_matrix
+        meta_ref = pd.DataFrame(
+            {"grp": pd.Categorical(["G0"] * 6 + ["G1"] * 6 + ["G2"] * 6, categories=["G0", "G1", "G2"], ordered=False)},
+            index=[f"D{d:02d}" for d in range(D)],
+        )
+        seen_codings = set()
+        for ref_lvl in ("G0", "G1", "G2"):
+            d_expr = f"~ C(grp, Treatment(reference={ref_lvl!r}))"
+            seen_codings.add(build_design_matrix(meta_ref, d_expr, "grp")[0].tobytes())
+            r = fl.fit_arrays(Z, sids, meta_ref, design=d_expr, contrast="grp", align="none", n_draws=256, seed=0, device="cpu")
+            assert float(r.da_sig[yt].mean()) >= 0.90, f"Lost expanded pop on ({f1},{f2}) ref {ref_lvl}"
+            assert float(r.da_sig[~yt].mean()) <= 0.02, f"Wrong reference on ({f1},{f2}) ref {ref_lvl}"
+            assert np.array_equal(r.da_sig, ref_sig), f"Coding flip on ({f1},{f2}) ref {ref_lvl}"
+        assert len(seen_codings) == 3
 
     # Direct O(q) rotation equivariance check on live _multivariate_cauchy_mode_residual_batch
     rg_r = np.random.default_rng(42)
@@ -2953,8 +2985,9 @@ def test_v091_omnibus_high_breakdown_45pct_expansion():
 
 
 def test_v010_omnibus_eb_score_24_orders_and_pure_null():
-    """O(q)-invariant omnibus ||P @ beta_eb_vec||_2 da_score matches across all 24 ABCD orders (span <= 1e-11)."""
+    """O(q)-invariant omnibus ||P @ beta_eb_vec||_2 da_score matches across 24 ABCD orders and distinct Treatment references (span <= 1e-10)."""
     import itertools
+    from fulcrum.glmm import build_design_matrix
     cells = np.repeat(np.arange(8), 2048)
     ids = np.array([f"S{i}" for i in range(8)])
     counts = np.array([[64, 960, 512, 512], [960, 64, 512, 512]])
@@ -2973,7 +3006,20 @@ def test_v010_omnibus_eb_score_24_orders_and_pure_null():
             ref_sc = r.da_score
         else:
             max_span = max(max_span, float(np.max(np.abs(r.da_score - ref_sc))))
-    assert max_span <= 1e-10, f"Omnibus EB da_score drifted across 24 orders: {max_span}"
+    df_ref = pd.DataFrame(
+        {"batch": pd.Categorical([0, 0, 0, 1, 1, 1, 2, 2]), "condition": pd.Categorical(list("ACBDABDC"), categories=list("ABCD"), ordered=False)},
+        index=ids,
+    )
+    seen_codings = set()
+    for ref_lvl in "ABCD":
+        d_expr = f"~ batch + C(condition, Treatment(reference={ref_lvl!r}))"
+        seen_codings.add(build_design_matrix(df_ref, d_expr, "condition")[0].tobytes())
+        r = fl.fit_arrays(Z, ids[cells], df_ref, design=d_expr, contrast="condition", seed=0, device="cpu")
+        assert np.all(np.isfinite(r.da_score)) and np.all(r.da_score >= 0.0)
+        assert r.da_neglog10_p is not None and np.all(np.isfinite(r.da_neglog10_p))
+        max_span = max(max_span, float(np.max(np.abs(r.da_score - ref_sc))))
+    assert len(seen_codings) == 4
+    assert max_span <= 1e-10, f"Omnibus EB da_score drifted across 24 orders / distinct codings: {max_span}"
 
 
 def test_v010_parallel_cpu_thread_determinism_and_serial_parity(monkeypatch):

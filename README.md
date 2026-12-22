@@ -229,6 +229,7 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 - **Alignment envelope:** Displacements ≥ 5 SD read as new states, and global staining-intensity changes need per-slide normalization first.
 - **Non-count & uniform-shift limits:** Depth-shifted `log1p`, binary 0/1, and `sqrt` inputs need raw counts via `layer=` or `log_depth` in `design`. A uniform identical shift across ≥ 60% of genes (`60%_const4`) cannot be separated from library size without spike-ins (heterogeneous 60% `unif[2,8]` gets 180/180 TP at 1.7/120 FP).
 - **Identical majority shifts:** If >50% of replicated populations shift together, Fulcrum flags `reference_weight_share < 0.5` and reports `alt_reference_lfc_shift`, but spike-ins or known anchors are required to fix absolute direction.
+- **Unordered nominal omnibus coding:** Unordered categorical omnibus targets written as bare factors (`x`, `Q('x')`, `C(x)`, or `C(Q('x'))`) are coded with sorted levels; ordered factors, scalar or linear contrasts, nuisance references, and explicit Patsy contrast specs keep their requested coding.
 
 <details><summary>Fixed internal constants</summary>
 
