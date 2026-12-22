@@ -1,8 +1,8 @@
 """Donor-Level Multi-Covariate QuasiPoisson-Lognormal Laplace GLMM & Smyth EB Dispersion."""
 from __future__ import annotations
 from dataclasses import dataclass
-import math
 import ast
+import math
 import numpy as np
 import pandas as pd
 import patsy
@@ -54,6 +54,36 @@ def _parse_linear_contrast_expr(expr: str, col_names: list[str]) -> np.ndarray |
     if float(np.linalg.norm(vec)) <= 1e-12:
         return None
     return vec
+
+
+def _extract_q_col(node: ast.AST) -> str | None:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "Q"
+        and len(node.args) == 1
+        and len(node.keywords) == 0
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ):
+        return node.args[0].value
+    return None
+
+
+def _bare_nominal_col(expr: str) -> str | None:
+    """Return the column name iff expr is strictly x, Q('x'), C(x), or C(Q('x'))."""
+    body = ast.parse(expr.strip(), mode="eval").body
+    if (
+        isinstance(body, ast.Call)
+        and isinstance(body.func, ast.Name)
+        and body.func.id == "C"
+        and len(body.args) == 1
+        and len(body.keywords) == 0
+    ):
+        body = body.args[0]
+    if isinstance(body, ast.Name):
+        return body.id
+    return _extract_q_col(body)
 
 
 def build_design_matrix(
@@ -214,36 +244,40 @@ def build_design_matrix(
     target_is_cat = all(col_is_cat[j] for j in target_cols)
 
     if target_is_cat and len(target_cols) > 1:
-        # An unordered nominal omnibus hypothesis does not choose a reference
-        # category. Give Patsy a canonical coding so equivalent user category
-        # orders also have identical floating-point designs and permutation
-        # ties. Scalar and explicit linear contrasts retain their requested
-        # reference coding; ordered factors retain their declared order.
-        # Canonicalize only covariates belonging to the tested term. Changing
-        # a nuisance factor's reference in an interaction model would change
-        # the main-effect hypothesis, not merely its floating-point coding.
-        target_names = set()
+        # Canonicalize only bare nominal targets (x, Q('x'), C(x), C(Q('x')))
+        # never referenced inside any non-bare factor expression in the design.
+        # Non-bare references are matched conservatively (by Name, string
+        # Constant, or Attribute) so order-dependent Patsy expressions and
+        # nuisance references in interaction models keep their exact coding.
+        target_names: set[str] = set()
+        non_bare_refs: set[str] = set()
+        columns = set(meta.columns)
         for term in dinfo.terms:
             sl = dinfo.term_name_slices[term.name()]
-            if not any(j in target_set for j in range(sl.start, sl.stop)):
-                continue
+            is_target_term = any(j in target_set for j in range(sl.start, sl.stop))
             for factor in term.factors:
-                for node in ast.walk(ast.parse(factor.name(), mode="eval")):
-                    if isinstance(node, ast.Name) and node.id in meta.columns:
-                        target_names.add(node.id)
-                    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                          and node.func.id == "Q" and len(node.args) == 1
-                          and isinstance(node.args[0], ast.Constant)
-                          and node.args[0].value in meta.columns):
-                        target_names.add(node.args[0].value)
+                bare_col = _bare_nominal_col(factor.name())
+                if bare_col is not None and bare_col in columns:
+                    if is_target_term:
+                        target_names.add(bare_col)
+                    continue
+                for node in ast.walk(ast.parse(factor.name().strip(), mode="eval")):
+                    if isinstance(node, ast.Name) and node.id in columns:
+                        non_bare_refs.add(node.id)
+                    elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in columns:
+                        non_bare_refs.add(node.value)
+                    elif isinstance(node, ast.Attribute) and node.attr in columns:
+                        non_bare_refs.add(node.attr)
+        target_names -= non_bare_refs
         changed = False
-        for name in target_names:
+        for name in sorted(target_names):
             value = meta[name]
             if isinstance(value.dtype, pd.CategoricalDtype) and not value.cat.ordered:
                 categories = list(value.cat.categories)
                 try:
                     canonical = sorted(categories)
                 except TypeError:
+                    # Mixed-type fallback order is arbitrary (e.g. repr sorts 10 before 2) but deterministic.
                     canonical = sorted(categories, key=lambda x: (type(x).__module__, type(x).__qualname__, repr(x)))
                 if categories != canonical:
                     meta[name] = value.cat.reorder_categories(canonical)

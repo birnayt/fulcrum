@@ -12,13 +12,6 @@ Fulcrum asks two questions of every region of a single-cell manifold: did these 
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
 
-Unordered categorical omnibus targets use sorted target levels for reproducible
-floating-point coding. This can change the displayed target design-column names
-relative to category storage order. Ordered factors, scalar and explicit linear
-contrasts, nuisance-factor references, and explicit Patsy reference/level choices
-retain their requested meaning. This does not claim invariance to every possible
-contrast coding or cure all floating-point permutation ties.
-
 ## What's new in v0.10.0
 
 - **EB-shrunk `da_score`:** Default `da_score` is now `|da_lfc|` (`q = 1`) and inverse-free `O(q)`-invariant `||P @ (shrink * u_m)||_2 / ln 2` (`q >= 2`); `-log10(p)` stays in `da_neglog10_p` (`da_sig` unchanged). Lifts Dann AUPRC 0.815 → **0.898**, Rare 0.610 → **0.649**, and 36-scenario mean 0.678 → **0.730** (3-vs-3: 0.836 → **0.946**), span 4.4e-15.
@@ -233,6 +226,7 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 - **Alignment envelope:** Displacements ≥ 5 SD read as new states, and global staining-intensity changes need per-slide normalization first.
 - **Non-count & uniform-shift limits:** Depth-shifted `log1p`, binary 0/1, and `sqrt` inputs need raw counts via `layer=` or `log_depth` in `design`. A uniform identical shift across ≥ 60% of genes (`60%_const4`) cannot be separated from library size without spike-ins (heterogeneous 60% `unif[2,8]` gets 180/180 TP at 1.7/120 FP).
 - **Identical majority shifts:** If >50% of replicated populations shift together, Fulcrum flags `reference_weight_share < 0.5` and reports `alt_reference_lfc_shift`, but spike-ins or known anchors are required to fix absolute direction.
+- **Unordered nominal omnibus coding:** Unordered categorical omnibus targets written as bare factors (`x`, `Q('x')`, `C(x)`, or `C(Q('x'))`) are coded with sorted levels; ordered factors, scalar or linear contrasts, nuisance references, and explicit Patsy contrast specs keep their requested coding.
 
 <details><summary>Fixed internal constants</summary>
 
