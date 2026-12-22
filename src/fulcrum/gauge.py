@@ -47,7 +47,8 @@ def compute_heat_trace_weights(
         P_dm = np.maximum(C_leaf, 0.0) / np.maximum(donor_counts.astype(np.float64)[:, None], 1.0)
         s1 = np.sum(P_dm, axis=0)
         s2 = np.sum(P_dm * P_dm, axis=0)
-        donor_rep_w = np.where(s2 > 1e-30, (s1 * s1) / (D * s2), 0.0)
+        donor_rep_w = np.zeros(M, dtype=np.float64)
+        np.divide(s1 * s1, D * s2, out=donor_rep_w, where=(s2 > 1e-30))
     else:
         donor_rep_w = np.ones(M, dtype=np.float64)
 
