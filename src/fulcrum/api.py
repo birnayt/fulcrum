@@ -105,7 +105,6 @@ def _build_empty_latent_result(
     node0 = TreeNode(
         node_id=0,
         parent=-1,
-        depth=0,
         indices=None,
         mass=1.0,
         n_eff_node=n_eff_donor,

@@ -147,7 +147,7 @@ def exact_permutation_space_info(
 
     b_orbit = (total // 2) if neg_sym else total
     b_nontrivial = max(b_orbit - 1, 0)
-    p_min = 1.0 / float(b_orbit) if b_orbit > 0 else 0.0
+    p_min = 0.0 if b_orbit > 10**18 else (1.0 / float(b_orbit) if b_orbit > 0 else 0.0)
     return {
         "b_exact": int(total),
         "neg_symmetric": bool(neg_sym),
@@ -158,19 +158,6 @@ def exact_permutation_space_info(
         "groups": groups,
         "blk_inv": blk_inv,
     }
-
-
-def count_exact_permutations(
-    x_target: np.ndarray,
-    batch_strata: np.ndarray | None,
-    target_is_categorical: bool,
-    sample_blocks: np.ndarray | None = None,
-) -> int:
-    """Count distinct exact stratified permutations (respects sample_blocks)."""
-    info = exact_permutation_space_info(
-        x_target, batch_strata, target_is_categorical, sample_blocks=sample_blocks
-    )
-    return int(info["b_exact"])
 
 
 def _unique_multiset_perms(vals_codes: np.ndarray):
@@ -322,43 +309,36 @@ class StratifiedPermutationStream:
         return np.stack(plist, axis=0), self.exact_complete
 
 
-def generate_stratified_permutations(
-    x_target: np.ndarray,
-    batch_strata: np.ndarray,
-    B_target: int,
-    rng: np.random.Generator,
-    sample_blocks: np.ndarray | None = None,
-    exact_enum_cap: int = 0,
-) -> np.ndarray:
-    """
-    Generate distinct non-trivial stratified permutation orbits of x_target (1D or 2D).
-    Enumerates the full orbit space deterministically whenever b_nontrivial <= max(B_target, exact_enum_cap).
-    """
-    stream = StratifiedPermutationStream(x_target, batch_strata, rng, sample_blocks=sample_blocks)
-    n_req = max(int(B_target), int(exact_enum_cap)) if (exact_enum_cap > 0 and stream.b_nontrivial <= exact_enum_cap) else int(B_target)
-    draws, _ = stream.draw_batch(n_req)
-    return draws
+    def sample_random_batch(self, n_want: int) -> np.ndarray:
+        """Draw n_want exchangeable random stratified permutations (for hybrid continuation after exact exhaustion)."""
+        shape = (0, self.D) if self.is_1d else (0, self.D, self.q)
+        if n_want <= 0 or self.mode == "none" or len(self.groups) == 0:
+            return np.empty(shape, dtype=np.float64)
+        plist: list[np.ndarray] = []
+        for _ in range(int(n_want)):
+            Up = self.U_base.copy()
+            for grp in self.groups:
+                if len(grp) > 1:
+                    Up[grp] = self.U_base[self.rng.permutation(grp)]
+            Xp_draw = Up[self.blk_inv] if self.mode == "between_block" else Up
+            plist.append(Xp_draw[:, 0] if self.is_1d else Xp_draw)
+        return np.stack(plist, axis=0)
 
-
-def weighted_bh_qvals(pvals: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
-    """Benjamini-Hochberg adjusted p-values (standard plain BH when weights=None)."""
+def weighted_bh_qvals(pvals: np.ndarray) -> np.ndarray:
+    """Standard unweighted Benjamini-Hochberg step-up adjusted p-values."""
     p = np.clip(np.asarray(pvals, dtype=np.float64), 0.0, 1.0)
     M = len(p)
     if M == 0:
         return np.array([], dtype=np.float64)
-    if weights is not None:
-        w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-12)
-        w = w * (M / float(np.sum(w)))
-        p_eff = np.clip(p / w, 0.0, 1.0)
-    else:
-        p_eff = p
-    order = np.argsort(p_eff, kind="mergesort")
+    order = np.argsort(p, kind="mergesort")
+    ranked = p[order]
     ranks = np.arange(1, M + 1, dtype=np.float64)
-    q_sorted = np.minimum.accumulate((p_eff[order] * M / ranks)[::-1])[::-1]
+    q_ranked = ranked * float(M) / ranks
+    q_ranked = np.minimum.accumulate(q_ranked[::-1])[::-1]
+    q_ranked = np.clip(q_ranked, 0.0, 1.0)
     q = np.empty(M, dtype=np.float64)
-    q[order] = np.clip(q_sorted, 0.0, 1.0)
+    q[order] = q_ranked
     return q
-
 
 def grenander_lfdr(pvals: np.ndarray) -> np.ndarray:
     """
@@ -417,23 +397,6 @@ def grenander_lfdr(pvals: np.ndarray) -> np.ndarray:
     out = np.empty(M, dtype=np.float64)
     out[order] = np.clip(lfdr_s, 0.0, 1.0)
     return out
-
-
-def _empirical_pvals_pooled(obs_vals: np.ndarray, null_mat: np.ndarray) -> np.ndarray:
-    """
-    Exact Phipson-Smyth pooled empirical p-values with IEEE-754 tie tolerance (1e-12):
-      p_m = (1 + #{T_null >= T_obs - 1e-12}) / (1 + B * M)
-    Strictly alpha-independent and monotone.
-    """
-    raw_pool = np.asarray(null_mat, dtype=np.float64).ravel()
-    pool = np.sort(raw_pool[~np.isnan(raw_pool)])
-    n_pool = len(pool)
-    if n_pool == 0:
-        return np.ones_like(obs_vals, dtype=np.float64)
-    idx = np.searchsorted(pool, obs_vals - 1e-12, side="left")
-    exceed = n_pool - idx
-    p = (1.0 + exceed.astype(np.float64)) / (1.0 + float(n_pool))
-    return np.clip(p, 0.0, 1.0)
 
 
 def _wilson_score_interval(p_hat: np.ndarray, n_eff: np.ndarray, z: float) -> tuple[np.ndarray, np.ndarray]:
@@ -565,13 +528,13 @@ class SequentialCalibrationTracker:
         se_lf_w = np.minimum(se_q_w * (lf / np.maximum(q, 1e-12)), 1.0)
         return qL, qU, se_q_w, se_lf_w
 
-    def achieved_mc_se(self, exact_complete: bool = False, check_lfdr: bool = True) -> tuple[float, float]:
+    def achieved_mc_se(self, exact_complete: bool = False) -> tuple[float, float]:
         """Return achieved worst-case Monte Carlo SE (mc_se_q, mc_se_lfdr); exactly (0.0, 0.0) on exact exhaustion."""
         if exact_complete or self.N_pool == 0 or self.M == 0 or self.B_done == 0:
             self.last_mc_se_q = 0.0
             self.last_mc_se_lfdr = 0.0
             return 0.0, 0.0
-        fpc = max(1.0 - float(self.B_done) / float(self.b_nontrivial), 0.0) if self.b_nontrivial > 0 else 1.0
+        fpc = max(1.0 - float(self.B_done) / (float('inf') if self.b_nontrivial > 10**18 else float(self.b_nontrivial)), 0.0) if self.b_nontrivial > 0 else 1.0
         if fpc <= 0.0:
             self.last_mc_se_q = 0.0
             self.last_mc_se_lfdr = 0.0
@@ -599,7 +562,7 @@ class SequentialCalibrationTracker:
             self.last_mc_se_q = 0.0
             self.last_mc_se_lfdr = 0.0
             return True
-        fpc = max(1.0 - float(self.B_done) / float(self.b_nontrivial), 0.0) if self.b_nontrivial > 0 else 1.0
+        fpc = max(1.0 - float(self.B_done) / (float('inf') if self.b_nontrivial > 10**18 else float(self.b_nontrivial)), 0.0) if self.b_nontrivial > 0 else 1.0
         if fpc <= 0.0:
             self.last_mc_se_q = 0.0
             self.last_mc_se_lfdr = 0.0
@@ -690,6 +653,7 @@ def correlated_sure_witness_batch(
         Psi_u = (Psi_mat.reshape(B * n_u, M) @ eigvecs_L).reshape(B, n_u, M)
         Psi_w2u = ((Psi_mat * inv_se2[:, None, :]).reshape(B * n_u, M) @ eigvecs_L).reshape(B, n_u, M)
     cross_ev = np.sum(Psi_w2u * Psi_u, axis=1)  # (B, M)
+    del Psi_w2u
 
     best_sure = np.full(B, np.inf, dtype=np.float64)
     best_lam = np.zeros(B, dtype=np.float64)
@@ -781,13 +745,19 @@ def _bell_mccaffrey_df_wls_1dof(
         wd = W0[None, :, :] * d_val  # (Bb, D, M)
         wd_t = np.ascontiguousarray(wd.transpose(0, 2, 1)).reshape(Bb * M, D)
         C0 = (wd_t @ X0_pairs).reshape(Bb, M, P0, P0)
+        del wd_t
         KC0 = np.matmul(X0W0X0_inv[None, :, :, :], C0)
+        del C0
         tr_c0 = np.sum(KC0 * np.swapaxes(KC0, 2, 3), axis=(2, 3))  # (Bb, M)
+        del KC0
 
         wdx_t = np.ascontiguousarray((wd * x_orth).transpose(0, 2, 1)).reshape(Bb * M, D)
+        del wd
         v0 = (wdx_t @ X0).reshape(Bb, M, P0) / np.sqrt(info)[:, :, None]
+        del wdx_t
         kv0 = np.matmul(X0W0X0_inv[None, :, :, :], v0[:, :, :, None])[:, :, :, 0]
         v0kv0 = np.sum(v0 * kv0, axis=2)
+        del v0, kv0
         tu = np.sum(d_val * w_hc, axis=1) ** 2
         tr2_g = np.sum(d_val * d_val * (1.0 - 2.0 * h_raw), axis=1) + tr_c0 + 2.0 * v0kv0 + tu
         return np.clip((tr_g * tr_g) / np.maximum(tr2_g, 1e-30), 1.0, df_cap)
@@ -1151,7 +1121,9 @@ def run_exchangeable_da_inference(
             ux = x_blk[:, :, None] * sqrt_W0[None, :, :]
             coeff0 = np.einsum("mdr,bdm->bmr", U0_w, ux, optimize=True)
             ux_orth = ux - np.einsum("mdr,bmr->bdm", U0_w, coeff0, optimize=True)
+            del ux, coeff0
             x_orth = ux_orth * inv_sqrt_W0[None, :, :]
+            del ux_orth
         else:
             x_orth = np.broadcast_to(x_blk[:, :, None], (Bb_l, D, M)).copy()
         wx_orth = W0[None, :, :] * x_orth
@@ -1167,6 +1139,7 @@ def run_exchangeable_da_inference(
         else:
             h_full = np.clip(h0_mat[None, :, :] + w_hc, 0.0, 0.90)
             inv_1mh = 1.0 / (1.0 - h_full)
+            del h_full
             sqrt_inv_1mh = np.sqrt(inv_1mh)
             df_des = _bell_mccaffrey_df_wls_1dof(
                 W0, x_orth, X0, X0W0X0_inv, info, h0_raw, w_hc, inv_1mh, df_full, X0_pairs=X0_pairs
@@ -1191,6 +1164,7 @@ def run_exchangeable_da_inference(
         score = np.sum(x_orth * sr_blk, axis=1)
         beta = score / info
         r_full = r0_blk - beta[:, None, :] * wx_orth
+        del wx_orth
 
         if has_blocks and G_mat is not None:
             u_blk = _agg_blocks(x_orth * r_full)  # (Bb, n_units, M)
@@ -1201,6 +1175,7 @@ def run_exchangeable_da_inference(
             Psi = (x_orth * r_full * sqrt_inv_1mh) / info[:, None, :]
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
+        del a_hc, r_full, inv_1mh, sqrt_inv_1mh, x_orth
         sp_hc, d0_b = smyth_eb_shrink_batch(phi_hc_raw, df_des)
         phi_post = np.maximum(sp_hc, phi_min)
         df_tot = np.minimum(d0_b, 1e4)[:, None] + df_des
@@ -1318,7 +1293,7 @@ def run_exchangeable_da_inference(
     # Exact pooled-leaf minimum attainable BH q-value when 1 of M leaves achieves zero exceedances
     # across b_nontrivial = b_orbit - 1 non-trivial orbits: p_min = 1 / (1 + (b_orbit - 1) * M), q_min = M * p_min.
     q_min_attainable = (
-        float(M) / (1.0 + float(b_orbit - 1) * float(M))
+        (0.0 if b_orbit > 10**18 else float(M) / (1.0 + float(b_orbit - 1) * float(M)))
         if (use_perm and M > 0 and b_orbit > 1)
         else (1.0 if use_perm else 0.0)
     )
@@ -1387,7 +1362,7 @@ def run_exchangeable_da_inference(
             "n_draws_capped": False,
             "leaf_beta_raw": leaf_beta_raw,
             "leaf_beta_eb": leaf_beta_eb_smooth,
-        "leaf_beta_eb_vec": leaf_beta_eb_vec,
+            "leaf_beta_eb_vec": leaf_beta_eb_vec,
             "leaf_se": leaf_se,
             "leaf_pval": ones_m,
             "leaf_fdr": ones_m.copy(),
@@ -1469,6 +1444,7 @@ def run_exchangeable_da_inference(
             _, _, _, t_sure_b = correlated_sure_witness_batch(
                 b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
             )
+            del Psi_b
             return -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
         return _eval_omnibus_block(x_chunk, r0_b, sr_b, cached_design=None)
 
@@ -1573,6 +1549,7 @@ def run_exchangeable_da_inference(
                     b_adj_b, se_b, Psi_b, eigvals_L, eigvecs_L, tau_cap=tau_comp, leaf_degrees=leaf_degrees
                 )
                 null_chunk = -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
+                del Psi_b
             else:
                 Xp_b = np.broadcast_to(Xp_obs[None, :, :], (nb, D, q))
                 null_chunk = _eval_omnibus_block(Xp_b, r0_b, sr_b, cached_design=obs_design_q)
@@ -1589,7 +1566,7 @@ def run_exchangeable_da_inference(
             _eval_and_ingest_perm(draws_arr)
         else:
             _eval_and_ingest_boot(B_fixed)
-        mc_se_q, mc_se_lfdr = tracker.achieved_mc_se(exact_complete=exact_done, check_lfdr=True)
+        mc_se_q, mc_se_lfdr = tracker.achieved_mc_se(exact_complete=exact_done)
     else:
         # Exact sequential self-stopping in doubling batches with safety ceiling max_draws
         mc_tol_eff = float(mc_tol) if mc_tol is not None else (0.05 * float(alpha))
@@ -1622,7 +1599,7 @@ def run_exchangeable_da_inference(
                 break
             batch_want = max(tracker.B_done, batch_want)
             stage_k += 1
-        mc_se_q, mc_se_lfdr = tracker.achieved_mc_se(exact_complete=exact_done, check_lfdr=True)
+        mc_se_q, mc_se_lfdr = tracker.achieved_mc_se(exact_complete=exact_done)
 
     leaf_pval, leaf_fdr, leaf_lfdr = tracker.estimates()
     leaf_sig = leaf_fdr <= alpha

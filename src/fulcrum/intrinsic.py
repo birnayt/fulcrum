@@ -274,10 +274,10 @@ class IntrinsicShiftResult:
     cell_shift_mag: np.ndarray     # (N,) smooth expression shift magnitude
     gene_tstat: np.ndarray         # (G,) peak signed moderated LOO+HC3 t-statistic across active leaves
     gene_lfc: np.ndarray           # (G,) contrast expression shift at peak leaf
-    gene_pval: np.ndarray          # (G,) Simes combined p-value across active leaves
+    gene_pval: np.ndarray          # (G,) Simes combined p-value across active leaves and pooled donor-level meta-test
     gene_fdr: np.ndarray           # (G,) BH FDR across genes
     q_star: float                  # significance threshold alpha
-    calibration_regime: str        # exact_stratified_permutation or donor_coupled_orthogonal_rotation
+    calibration_regime: str        # exact_stratified_permutation, hybrid_permutation_rotation, or donor_coupled_orthogonal_rotation
     exposure_norm_applied: bool = False  # True when median-of-ratios donor exposure normalization ran
     p_min_attainable: float = 0.0  # Exact combinatorial minimum attainable permutation p-value
     design_underpowered_for_alpha: bool = False  # True when p_min_attainable > alpha
@@ -411,7 +411,21 @@ def _scan_expression_exposure(
                     minlength=N,
                 )
         else:
-            L_cell = np.asarray(X_expr.sum(axis=1, dtype=np.float64), dtype=np.float64).ravel()
+            if sp.isspmatrix_csr(X_expr):
+                indptr = X_expr.indptr
+                data_arr = X_expr.data
+                for r0 in range(0, N, 4096):
+                    r1 = min(r0 + 4096, N)
+                    p0, p1 = int(indptr[r0]), int(indptr[r1])
+                    if p1 > p0:
+                        rel = indptr[r0:r1] - p0
+                        nz_rows = indptr[r0 + 1 : r1 + 1] > indptr[r0:r1]
+                        if np.any(nz_rows):
+                            L_cell[r0:r1][nz_rows] = np.add.reduceat(
+                                np.asarray(data_arr[p0:p1], dtype=np.float64), rel[nz_rows]
+                            )
+            else:
+                L_cell = np.asarray(X_expr.sum(axis=1, dtype=np.float64), dtype=np.float64).ravel()
     elif isinstance(X_expr, np.ndarray):
         if X_expr.size > 0:
             if not np.all(np.isfinite(X_expr)):
@@ -577,6 +591,12 @@ def _scan_expression_exposure(
     e_med = float(np.median(E_mean[pos_e])) if np.any(pos_e) else 1.0
 
     if not mats:
+        warnings.warn(
+            "No leaf had >= 2 genes positive across all present donors for exposure normalization; "
+            "falling back to donor mean library-size ratios.",
+            UserWarning,
+            stacklevel=3,
+        )
         sf = np.where(pos_e, E_mean / max(e_med, 1e-12), 1.0)
         pos_sf = sf > 1e-12
         if np.any(pos_sf):
@@ -706,9 +726,17 @@ def _scan_expression_exposure(
         alpha = alpha_new
 
     sf = np.exp(np.clip(alpha, -10.0, 10.0))
+    n_mixed = 0
     for d in range(D):
         if not act_d[d] and E_mean[d] > 1e-12:
             sf[d] = E_mean[d] / max(e_med, 1e-12)
+            n_mixed += 1
+    if n_mixed > 0:
+        warnings.warn(
+            f"{n_mixed} donor(s) lacked shared positive genes for exposure normalization and used mean library-size ratios.",
+            UserWarning,
+            stacklevel=3,
+        )
     pos_sf = sf > 1e-12
     if np.any(pos_sf):
         sf /= max(float(np.median(sf[pos_sf])), 1e-12)
@@ -996,45 +1024,115 @@ def _eval_leaf_null_batch(
     G_loc = ctx["G_loc"]
     b_loc = ctx["b_loc"]
 
-    if q == 1 and not has_blocks:
+    if q == 1:
         if use_perm:
             assert perm_Xp_blk is not None
             Z_b = perm_Xp_blk[:, pres_donors, 0] * sw[None, :]
-        else:
-            assert rot_mat_blk is not None
+        elif has_blocks and G_loc is not None:
+            target_const_in_blk_m = ctx["target_const_in_blk_m"]
+            blk_pres = ctx["blk_pres"]
+            B_sw = ctx["B_sw"]
+            b_n2 = ctx["b_n2"]
+            f_bet = ctx["f_bet"]
+            f_wit = ctx["f_wit"]
+            scale_bet = ctx["scale_bet"]
+            scale_wit = ctx["scale_wit"]
+            if target_const_in_blk_m or f_bet >= 1.0 - 1e-6:
+                assert rot_blk_units_blk is not None
+                Z_b = rot_blk_units_blk[:, blk_pres, 0] * sw[None, :]
+            elif f_wit >= 1.0 - 1e-6:
+                assert rot_samp_raw_blk is not None
+                Z_r = rot_samp_raw_blk[:, pres_donors, 0]
+                Z_b = Z_r - ((Z_r @ B_sw.T) / b_n2[None, :]) @ B_sw
+            else:
+                assert rot_blk_units_blk is not None and rot_samp_raw_blk is not None
+                Z_bet = rot_blk_units_blk[:, blk_pres, 0] * sw[None, :]
+                Z_r = rot_samp_raw_blk[:, pres_donors, 0]
+                Z_wit = Z_r - ((Z_r @ B_sw.T) / b_n2[None, :]) @ B_sw
+                Z_b = scale_bet * Z_bet + scale_wit * Z_wit
+        elif rot_mat_blk is not None:
             Z_b = rot_mat_blk[:, pres_donors, 0]
+        else:
+            assert rot_samp_raw_blk is not None
+            Z_b = rot_samp_raw_blk[:, pres_donors, 0]
+
         Z_o = Z_b - (Z_b @ Q0) @ Q0.T
         nrm = np.linalg.norm(Z_o, axis=1)
         valid_b = nrm > 1e-8
-        if use_perm and hc2_ok_obs and np.any(valid_b):
-            # Exclude global permutation draws whose local contrast coincides with +/- U_xp
-            v_idx = np.flatnonzero(valid_b)
-            U_tmp = Z_o[v_idx] / nrm[v_idx, None]
-            coinc = np.abs(U_tmp @ U_xp[:, 0]) >= (1.0 - 1e-10)
-            valid_b[v_idx[coinc]] = False
         if np.any(valid_b):
             U_b = Z_o[valid_b] / nrm[valid_b, None]
             GU_b = U_b @ G_sub
             ss_c_b = np.maximum(np.sum(U_b * GU_b, axis=1), 0.0)
-            u2 = U_b * U_b
-            h_f_b = h0_d[None, :] + u2
-            act_b = u2 > 1e-12
-            good_h = np.max(np.where(act_b, h_f_b, 0.0), axis=1) < (1.0 - 1e-4)
-            e2_b = np.maximum(diag_G[None, :] - 2.0 * U_b * GU_b + u2 * ss_c_b[:, None], 0.0)
-            d_b = np.where(act_b, u2 / np.maximum(1.0 - h_f_b, 1e-4), 0.0)
-            v_hc2_b = np.sum(d_b * e2_b, axis=1)
-            v_pool_b = np.maximum(ss_tot - ss_c_b, 1e-12 * ss_tot) / df_m
-            v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
-            F_b = ss_c_b / v_eff_b
-            if use_perm:
-                df_den_b = np.ones(len(U_b), dtype=np.float64)
-                if np.any(good_h):
-                    df_den_b[good_h] = _satterthwaite_df_unblocked(
-                        Q0, h0_d, U_b[good_h, :, None], d_b[good_h], om_n, df_m
-                    )
-                out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, df_den_b * p_eff_m)
+            if G_loc is not None and b_loc is not None:
+                # Memory-bounded vectorized cluster-robust Chung-Romano HC2/CR2 for q == 1 (<= ~32 MB slab per slice, algebraically identical to _hc2_stat_from_U_impl)
+                n_bv = len(U_b)
+                b_step = max(1, 4_000_000 // max(G_loc.shape[0] * G_loc.shape[1], 1))
+                out_v = np.empty(n_bv, dtype=np.float64)
+                for c0 in range(0, n_bv, b_step):
+                    c1 = min(c0 + b_step, n_bv)
+                    Uc = U_b[c0:c1]
+                    GUc = GU_b[c0:c1]
+                    ss_c = ss_c_b[c0:c1]
+                    W = Uc[:, None, :] * G_loc[None, :, :]  # (bc, n_blk, n_pres)
+                    w_n2 = np.sum(W * W, axis=2)  # (bc, n_blk)
+                    act_g = w_n2 > 1e-12
+                    WQ0 = W @ Q0  # (bc, n_blk, r0)
+                    h_num = np.sum(WQ0 * WQ0, axis=2) + w_n2 * w_n2
+                    h_a = np.where(act_g, np.clip(h_num / np.maximum(w_n2, 1e-30), 0.0, 1.0), 0.0)
+                    h_cap = np.minimum(h_a, 0.90)
+                    inv_1mh = np.where(act_g, 1.0 / (1.0 - h_cap), 0.0)
+                    WG = W @ G_sub  # (bc, n_blk, n_pres)
+                    W_GU = np.sum(W * GUc[:, None, :], axis=2)
+                    diag_w = np.sum(WG * W, axis=2) - 2.0 * w_n2 * W_GU + (w_n2 * w_n2) * ss_c[:, None]
+                    v_sum = np.sum(np.maximum(diag_w, 0.0) * inv_1mh, axis=1)
+                    v_pool_c = np.maximum(ss_tot - ss_c, 1e-12 * ss_tot) / df_m
+                    v_eff_c = np.where(v_sum > 0.0, np.maximum(v_sum, 1e-12 * ss_tot), v_pool_c)
+                    F_c = ss_c / v_eff_c
+                    if use_perm:
+                        has_any = np.any(act_g, axis=1)
+                        inv_sq = np.sqrt(inv_1mh)  # (bc, n_blk)
+                        ell_c = Uc * inv_sq[:, b_loc]  # (bc, n_pres)
+                        W_ell = ell_c[:, None, :] * G_loc[None, :, :]  # (bc, n_blk, n_pres)
+                        s_g = np.sum(W_ell * W_ell, axis=2)  # (bc, n_blk)
+                        QL0 = W_ell @ Q0  # (bc, n_blk, r0)
+                        QLu = np.sum(W_ell * Uc[:, None, :], axis=2, keepdims=True)  # (bc, n_blk, 1)
+                        QL_c = np.concatenate([QL0, QLu], axis=2) if r0 > 0 else QLu  # (bc, n_blk, r0+1)
+                        q_g = np.sum(QL_c * QL_c, axis=2)
+                        tr_bm = np.sum(np.maximum(s_g - q_g, 0.0), axis=1)
+                        FQ = np.einsum("bgi,bgj->bij", QL_c, QL_c)
+                        tr2_bm = np.sum(s_g * (s_g - 2.0 * q_g), axis=1) + np.sum(FQ * FQ, axis=(1, 2))
+                        df_den_c = np.where(has_any, np.clip((tr_bm * tr_bm) / np.maximum(tr2_bm, 1e-30), 1.0, df_m), 1.0)
+                        out_v[c0:c1] = -f_dist.logsf(np.maximum(F_c, 0.0), d1_m, df_den_c * p_eff_m)
+                    else:
+                        out_v[c0:c1] = -f_dist.logsf(np.maximum(F_c, 0.0), d1_m, ctx["df_den_obs"] * p_eff_m)
+                out[valid_b] = out_v
             else:
-                out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, ctx["df_den_obs"] * p_eff_m)
+                u2 = U_b * U_b
+                h_f_b = h0_d[None, :] + u2
+                act_b = u2 > 1e-12
+                good_h = np.max(np.where(act_b, h_f_b, 0.0), axis=1) < (1.0 - 1e-4)
+                e2_b = np.maximum(diag_G[None, :] - 2.0 * U_b * GU_b + u2 * ss_c_b[:, None], 0.0)
+                d_b = np.where(act_b, u2 / np.maximum(1.0 - h_f_b, 1e-4), 0.0)
+                v_hc2_b = np.sum(d_b * e2_b, axis=1)
+                v_pool_b = np.maximum(ss_tot - ss_c_b, 1e-12 * ss_tot) / df_m
+                v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
+                F_b = ss_c_b / v_eff_b
+                if use_perm:
+                    df_den_b = np.ones(len(U_b), dtype=np.float64)
+                    if np.any(good_h):
+                        df_den_b[good_h] = _satterthwaite_df_unblocked(
+                            Q0, h0_d, U_b[good_h, :, None], d_b[good_h], om_n, df_m
+                        )
+                    out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, df_den_b * p_eff_m)
+                else:
+                    out[valid_b] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, ctx["df_den_obs"] * p_eff_m)
+        if use_perm and "obs_T" in ctx and np.any(valid_b) and U_xp.shape[1] >= 1:
+            # Match exact nuisance-residualized contrast subspace span(U_b) == span(U_xp) up to sign
+            same_sub = np.abs(U_b @ U_xp[:, 0]) >= 1.0 - 1e-10
+            if np.any(same_sub):
+                out_v = out[valid_b]
+                out_v[same_sub] = ctx["obs_T"]
+                out[valid_b] = out_v
         return out
 
     # General multi-DoF (q >= 2) or block-clustered HC2 null draws
@@ -1076,8 +1174,9 @@ def _eval_leaf_null_batch(
         Ub_i, sb_i, _ = np.linalg.svd(Z_o, full_matrices=False)
         if len(sb_i) >= q and float(sb_i[-1]) > 1e-8:
             Ub_q = Ub_i[:, :q]
-            if use_perm and hc2_ok_obs:
-                if float(np.sum((Ub_q.T @ U_xp) ** 2)) >= float(q) - 1e-8:
+            if use_perm and "obs_T" in ctx and U_xp.shape[1] == q:
+                if float(np.sum((Ub_q.T @ U_xp) ** 2)) >= float(q) - 1e-10:
+                    out[bi] = ctx["obs_T"]
                     continue
             F_bi, _, df_den_bi, _ = _hc2_stat_from_U_impl(
                 Ub_q, G_sub, diag_G, Q0, h0_d, r0, q, df_m, ss_tot, om_n, G_loc, b_loc
@@ -1108,7 +1207,7 @@ def test_intrinsic_state_shift(
     """
     Streamed Sparse Sufficient-Statistic Intrinsic State-Shift & Gene Attribution:
       - Pure mathematical regime split: exact stratified permutation whenever a discrete exchangeable
-        group exists (b_exact > 0), with local identity exclusion on localized leaves (zero magic 32 cutoff!),
+        group exists (b_exact > 0), with unified per-leaf attainable-q Langsrud rotation on donor-localized leaves (zero null-pool trimming),
         and donor-coupled orthogonal rotation for continuous/unstratifiable covariates.
       - Exact sequential self-stopping when n_draws=None with memory-bounded (<= 128 MB) Gram caching.
       - Plain unweighted Benjamini-Hochberg q-values floored at exact combinatorial p_min_attainable.
@@ -1148,11 +1247,14 @@ def test_intrinsic_state_shift(
     p_min_attainable = float(perm_info["p_min_attainable"])
     # Exact pooled-leaf minimum attainable BH q-value across M leaves and b_orbit orbits:
     # M / (1 + (b_orbit - 1) * M) avoids any dead band between 1 / b_orbit and attainable BH q.
-    q_min_attainable = (
-        float(M) / (1.0 + float(b_orbit - 1) * float(M))
-        if (perm_info["b_exact"] > 0 and M > 0 and b_orbit > 1)
-        else (1.0 if perm_info["b_exact"] > 0 else 0.0)
-    )
+    def _q_min_from_orbit(b_orb: int, b_ex: int) -> float:
+        if b_ex <= 0 or b_orb > 10**18:
+            return 0.0
+        if M > 0 and b_orb > 1:
+            return float(M) / (1.0 + float(b_orb - 1) * float(M))
+        return 1.0
+
+    q_min_attainable = _q_min_from_orbit(b_orbit, int(perm_info["b_exact"]))
     perm_underpowered = bool(perm_info["b_exact"] > 0 and q_min_attainable > float(alpha))
     df_resid_all = int(D - int(np.linalg.matrix_rank(X_design)))
     # Derived small-design rule: when exact stratified permutations cannot reach alpha
@@ -1180,12 +1282,21 @@ def test_intrinsic_state_shift(
     else:
         perm_stream = None
 
-    def _draw_null_directions(n_want: int):
+    rng_rot = np.random.default_rng(seed + 19)
+    def _draw_null_directions(n_want: int, allow_hybrid_continue: bool = False):
         if use_perm and perm_stream is not None:
             draws, exact_done = perm_stream.draw_batch(n_want)
             nb = int(draws.shape[0])
+            if nb == 0 and allow_hybrid_continue and n_want > 0:
+                draws = perm_stream.sample_random_batch(n_want)
+                nb = int(draws.shape[0])
+                exact_done = False
             perm_Xp = (draws[:, :, None] if q == 1 else draws) if nb > 0 else np.empty((0, D, q), dtype=np.float64)
-            return nb, exact_done, perm_Xp, None, None, None
+            if nb == 0:
+                return nb, exact_done, perm_Xp, None, None, None
+            if has_blocks:
+                return nb, exact_done, perm_Xp, None, rng_rot.standard_normal((nb, n_blks_all, q)), rng_rot.standard_normal((nb, D, q))
+            return nb, exact_done, perm_Xp, rng_rot.standard_normal((nb, D, q)), None, None
         nb = int(n_want)
         if has_blocks:
             return nb, False, None, None, rng.standard_normal((nb, n_blks_all, q)), rng.standard_normal((nb, D, q))
@@ -1224,7 +1335,7 @@ def test_intrinsic_state_shift(
         X_expr, qm.donor_codes, qm.cell_leaf_hard, D, M, exposure_norm=exposure_norm
     )
 
-    can_cache = (n_draws is None) and (not exact_done)
+    can_cache = (n_draws is None) or (use_perm and b_nontrivial > 0 and int(n_draws) > b_nontrivial)
     cache_bytes = 0
     cache_cap_bytes = 128_000_000
     cache_complete = True
@@ -1336,12 +1447,27 @@ def test_intrinsic_state_shift(
         )
         d1_m = float(q) * p_eff_m
 
-        # Precompute block rotation decomposition when needed
+        # Unified per-leaf attainable-q rotation; requires HC2 estimability (hc2_ok_obs: max h < 1, since h=1 singleton arms have undefined df_den_obs)
+        leaf_use_perm = bool(
+            use_perm and (
+                (not hc2_ok_obs) or (
+                    _q_min_from_orbit(
+                        int((_li := exact_permutation_space_info(
+                            x_target_for_perm[pres_donors], batch_strata[pres_donors], target_is_categorical,
+                            sample_blocks=(sample_blocks[pres_donors] if sample_blocks is not None else None),
+                        ))["b_orbit"]),
+                        int(_li["b_exact"]),
+                    ) <= float(alpha)
+                )
+            )
+        )
+
+        # Precompute block rotation decomposition whenever this leaf uses rotation under block_key
         target_const_in_blk_m = target_const_in_blk
         blk_pres = blk_inv_all[pres_donors] if has_blocks else None
         B_sw = b_n2 = None
         f_bet = f_wit = scale_bet = scale_wit = 0.0
-        if (not use_perm) and has_blocks and G_loc is not None and b_loc is not None:
+        if (not leaf_use_perm) and has_blocks and G_loc is not None and b_loc is not None:
             if not target_const_in_blk_m:
                 tc_pres = t_codes_all[pres_donors]
                 target_const_in_blk_m = all(len(np.unique(tc_pres[b_loc == g_i])) == 1 for g_i in range(G_loc.shape[0]))
@@ -1393,7 +1519,7 @@ def test_intrinsic_state_shift(
                     gene_best_t[upd] = t_g[upd]
                     gene_best_lfc[upd] = beta_g[upd]
 
-        return {
+        ctx_out = {
             "m": m,
             "F_m": F_m,
             "obs_T": float(-f_dist.logsf(max(F_m, 0.0), d1_m, df_den_obs * p_eff_m)),
@@ -1411,6 +1537,7 @@ def test_intrinsic_state_shift(
             "U_xp": U_xp,
             "hc2_ok_obs": hc2_ok_obs,
             "df_den_obs": df_den_obs,
+            "leaf_use_perm": leaf_use_perm,
             "om_n": om_n,
             "r0": r0,
             "G_loc": G_loc,
@@ -1424,19 +1551,23 @@ def test_intrinsic_state_shift(
             "scale_bet": scale_bet,
             "scale_wit": scale_wit,
         }
+        return ctx_out
 
     # Pass 1: single O(nnz) streamed scan over X_expr across all M leaves
+    n_leaf_rot = 0
     for m in range(M):
         ctx = _build_leaf_context(m, compute_genes=True)
         if ctx is None:
             continue
+        if use_perm and (not ctx["leaf_use_perm"]):
+            n_leaf_rot += 1
         leaf_obs_F[m] = ctx["F_m"]
         leaf_obs_T[m] = ctx["obs_T"]
         leaf_shift_mag[m] = ctx["shift_mag"]
         active_leaves.append(m)
         if B1 > 0:
             col_1 = _eval_leaf_null_batch(
-                ctx, perm_Xp_1, rot_mat_1, rot_blk_1, rot_samp_1, use_perm, has_blocks, q, B1
+                ctx, perm_Xp_1, rot_mat_1, rot_blk_1, rot_samp_1, ctx["leaf_use_perm"], has_blocks, q, B1
             )
             null_T_cols_1.append(col_1)
         if can_cache:
@@ -1454,22 +1585,33 @@ def test_intrinsic_state_shift(
     n_draws_used = 0
     mc_se_val = 0.0
     n_draws_capped = False
+    has_hybrid_rot = bool(use_perm and n_leaf_rot > 0)
+    if has_hybrid_rot:
+        regime = "hybrid_permutation_rotation"
+        p_min_attainable = 0.0
+        warnings.warn(
+            f"{n_leaf_rot} of {len(active_leaves)} active donor-localized leaf/leaves have local "
+            f"minimum attainable BH q-value > alpha={alpha}; using donor-coupled Langsrud orthogonal rotation on those leaves.",
+            UserWarning,
+            stacklevel=3,
+        )
     if len(active_leaves) > 0 and B1 > 0:
         act_arr = np.array(active_leaves, dtype=np.int64)
         tracker = SequentialCalibrationTracker(
             leaf_obs_T[act_arr],
-            p_min_attainable=p_min_attainable,
-            b_nontrivial=b_nontrivial if use_perm else 0,
+            p_min_attainable=(0.0 if has_hybrid_rot else p_min_attainable),
+            b_nontrivial=(b_nontrivial if (use_perm and not has_hybrid_rot) else 0),
             n_groups=16,
         )
         null_mat_1 = np.column_stack(null_T_cols_1)  # (B1, M_act)
         tracker.update(null_mat_1)
         del null_T_cols_1, null_mat_1
 
+        exact_eff = bool(exact_done and not has_hybrid_rot)
         if n_draws is None:
             mc_tol_eff = float(mc_tol) if mc_tol is not None else (0.05 * float(alpha))
             stage_k = 1
-            while not tracker.is_settled(stage_k, alpha, mc_tol_eff, exact_complete=exact_done):
+            while not tracker.is_settled(stage_k, alpha, mc_tol_eff, exact_complete=exact_eff):
                 rem_cap = cap_draws - tracker.B_done
                 if rem_cap <= 0:
                     n_draws_capped = True
@@ -1481,12 +1623,13 @@ def test_intrinsic_state_shift(
                     )
                     break
                 b_next = min(max(tracker.B_done, b1_want), rem_cap)
-                nb_k, exact_done, pXp_k, rmat_k, rblk_k, rsamp_k = _draw_null_directions(b_next)
+                nb_k, exact_done, pXp_k, rmat_k, rblk_k, rsamp_k = _draw_null_directions(b_next, allow_hybrid_continue=has_hybrid_rot)
+                exact_eff = bool(exact_done and not has_hybrid_rot)
                 if nb_k == 0:
                     break
                 if cache_complete and len(leaf_cache) == len(active_leaves):
                     cols_k = [
-                        _eval_leaf_null_batch(ctx, pXp_k, rmat_k, rblk_k, rsamp_k, use_perm, has_blocks, q, nb_k)
+                        _eval_leaf_null_batch(ctx, pXp_k, rmat_k, rblk_k, rsamp_k, ctx["leaf_use_perm"], has_blocks, q, nb_k)
                         for ctx in leaf_cache
                     ]
                 else:
@@ -1495,12 +1638,33 @@ def test_intrinsic_state_shift(
                         ctx_m = _build_leaf_context(m_act, compute_genes=False)
                         assert ctx_m is not None
                         cols_k.append(
-                            _eval_leaf_null_batch(ctx_m, pXp_k, rmat_k, rblk_k, rsamp_k, use_perm, has_blocks, q, nb_k)
+                            _eval_leaf_null_batch(ctx_m, pXp_k, rmat_k, rblk_k, rsamp_k, ctx_m["leaf_use_perm"], has_blocks, q, nb_k)
                         )
                 tracker.update(np.column_stack(cols_k))
                 stage_k += 1
+        elif has_hybrid_rot and int(n_draws) > tracker.B_done:
+            while tracker.B_done < int(n_draws):
+                b_next = min(1024, int(n_draws) - tracker.B_done)
+                nb_k, exact_done, pXp_k, rmat_k, rblk_k, rsamp_k = _draw_null_directions(b_next, allow_hybrid_continue=True)
+                exact_eff = False
+                if nb_k == 0:
+                    break
+                if cache_complete and len(leaf_cache) == len(active_leaves):
+                    cols_k = [
+                        _eval_leaf_null_batch(ctx, pXp_k, rmat_k, rblk_k, rsamp_k, ctx["leaf_use_perm"], has_blocks, q, nb_k)
+                        for ctx in leaf_cache
+                    ]
+                else:
+                    cols_k = []
+                    for m_act in active_leaves:
+                        ctx_m = _build_leaf_context(m_act, compute_genes=False)
+                        assert ctx_m is not None
+                        cols_k.append(
+                            _eval_leaf_null_batch(ctx_m, pXp_k, rmat_k, rblk_k, rsamp_k, ctx_m["leaf_use_perm"], has_blocks, q, nb_k)
+                        )
+                tracker.update(np.column_stack(cols_k))
 
-        mc_se_val, _ = tracker.achieved_mc_se(exact_complete=exact_done)
+        mc_se_val, _ = tracker.achieved_mc_se(exact_complete=exact_eff)
         p_act, q_act, _ = tracker.estimates()
         leaf_pval[act_arr] = p_act
         leaf_fdr[act_arr] = q_act

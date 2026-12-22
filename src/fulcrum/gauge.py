@@ -285,23 +285,6 @@ def _multivariate_cauchy_mode_residual_batch(
     return c
 
 
-def _multivariate_cauchy_mode_batch(
-    beta_vec: np.ndarray,   # (B, M, q)
-    Info_mat: np.ndarray,   # (B, M, q, q)
-    phi_post: np.ndarray,   # (B, M)
-    w: np.ndarray,          # (M,)
-) -> np.ndarray:
-    """Vectorized q-dimensional multivariate Cauchy MLE (B, q), delegating to the residual-form solver."""
-    B, M, q = beta_vec.shape
-    if M == 0:
-        return np.zeros((B, q), dtype=np.float64)
-    inv_phi = 1.0 / np.maximum(phi_post, 1e-8)
-    Info_phi = Info_mat * inv_phi[:, :, None, None]
-    Tf_phi = np.einsum("bmjk,bmk->bmj", Info_phi, beta_vec, optimize=True)
-    f0_norm2_phi = np.maximum(np.einsum("bmj,bmj->bm", beta_vec, Tf_phi, optimize=True), 0.0)
-    return _multivariate_cauchy_mode_residual_batch(Info_phi, Tf_phi, f0_norm2_phi, w, q_dof=float(q))
-
-
 def stage2_asymmetric_eb_gauge_batch(
     beta: np.ndarray,
     se: np.ndarray,

@@ -26,7 +26,6 @@ def _resolve_torch_device(device: str):
 class TreeNode:
     node_id: int
     parent: int
-    depth: int
     indices: np.ndarray | None
     mass: float
     n_eff_node: float
@@ -37,8 +36,6 @@ class TreeNode:
     left: int = -1
     right: int = -1
     leaf_id: int = -1
-    split_axis: np.ndarray | None = None
-    split_thresh: float = 0.0
 
 
 @dataclass
@@ -327,6 +324,94 @@ def _1d_exact_gmm_bic_cuda(
 
 
 
+def _soft_assign_chunk_cpu(
+    Z_chunk: np.ndarray,
+    z_mean: np.ndarray,
+    C64: np.ndarray,
+    c_norm2: np.ndarray,
+    log_prior: np.ndarray,
+    inv_2var: np.ndarray,
+    q_use: int,
+    M: int,
+    mass_cut: float,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Unified CPU truncated soft-posterior kernel using a single in-place logit slab."""
+    Zc = Z_chunk.astype(np.float64)
+    Zc -= z_mean[None, :]
+    nc = Zc.shape[0]
+    z_norm2 = np.sum(Zc * Zc, axis=1, keepdims=True)
+    full = Zc @ C64.T
+    del Zc
+    full *= 2.0
+    np.subtract(z_norm2 + c_norm2[None, :], full, out=full)
+    np.maximum(full, 0.0, out=full)
+    full *= inv_2var[None, :]
+    np.subtract(log_prior[None, :], full, out=full)
+    if q_use < M:
+        np.negative(full, out=full)
+        cand = np.argpartition(full, q_use - 1, axis=1)[:, :q_use]
+        lp = -full[np.arange(nc)[:, None], cand]
+        del full
+        lp -= np.max(lp, axis=1, keepdims=True)
+        probs = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
+        del lp
+        probs /= np.maximum(np.sum(probs, axis=1, keepdims=True), 1e-30)
+        ord_p = np.argsort(-probs, axis=1)
+        p_sorted = np.take_along_axis(probs, ord_p, axis=1)
+        c_sorted = np.take_along_axis(cand, ord_p, axis=1)
+        del probs, ord_p
+        cs = np.cumsum(p_sorted, axis=1)
+        keep = np.zeros_like(p_sorted, dtype=bool)
+        keep[:, 0] = True
+        keep[:, 1:] = cs[:, :-1] < mass_cut
+        p_keep = np.where(keep, p_sorted, 0.0)
+        p_keep /= np.maximum(np.sum(p_keep, axis=1, keepdims=True), 1e-30)
+        return p_keep, c_sorted, keep, c_sorted[:, 0].astype(np.int32)
+    cell_hard = np.argmax(full, axis=1).astype(np.int32)
+    full -= np.max(full, axis=1, keepdims=True)
+    P_dense = np.exp(np.maximum(full, -50.0)).astype(np.float64)
+    del full
+    P_dense /= np.maximum(np.sum(P_dense, axis=1, keepdims=True), 1e-30)
+    return P_dense, None, None, cell_hard
+
+
+def _soft_assign_chunk_cuda(
+    Zc,
+    C_t,
+    c_norm2,
+    log_prior,
+    inv_2var,
+    q_use: int,
+    M: int,
+    mass_cut: float,
+):
+    """Unified CUDA truncated soft-posterior kernel (shared by accumulate & streaming projection)."""
+    import torch
+    z_norm2 = torch.sum(Zc * Zc, dim=1, keepdim=True)
+    d2 = torch.clamp(z_norm2 + c_norm2.unsqueeze(0) - 2.0 * (Zc @ C_t.T), min=0.0)
+    if q_use < M:
+        lp_all = log_prior.unsqueeze(0) - d2 * inv_2var.unsqueeze(0)
+        lp, cand = torch.topk(lp_all, k=q_use, dim=1, largest=True, sorted=False)
+        lp = lp - torch.amax(lp, dim=1, keepdim=True)
+        probs = torch.exp(torch.clamp(lp, min=-50.0)).to(torch.float64)
+        probs = probs / torch.clamp(torch.sum(probs, dim=1, keepdim=True), min=1e-30)
+        p_sorted, ord_p = torch.sort(probs, dim=1, descending=True)
+        c_sorted = torch.gather(cand, 1, ord_p)
+        cs = torch.cumsum(p_sorted, dim=1)
+        keep = torch.zeros_like(p_sorted, dtype=torch.bool)
+        keep[:, 0] = True
+        keep[:, 1:] = cs[:, :-1] < mass_cut
+        p_keep = torch.where(keep, p_sorted, torch.zeros_like(p_sorted))
+        p_keep = p_keep / torch.clamp(torch.sum(p_keep, dim=1, keepdim=True), min=1e-30)
+        return p_keep, c_sorted, c_sorted[:, 0].to(torch.int32)
+    lp = log_prior.unsqueeze(0) - d2 * inv_2var.unsqueeze(0)
+    cell_hard = torch.argmax(lp, dim=1).to(torch.int32)
+    lp = lp - torch.amax(lp, dim=1, keepdim=True)
+    P_dense = torch.exp(torch.clamp(lp, min=-50.0)).to(torch.float64)
+    P_dense = P_dense / torch.clamp(torch.sum(P_dense, dim=1, keepdim=True), min=1e-30)
+    return P_dense, None, cell_hard
+
+
 def _streaming_accumulate_cpu_serial(
     Z32: np.ndarray,
     leaf_centroids: np.ndarray,
@@ -349,7 +434,6 @@ def _streaming_accumulate_cpu_serial(
     G = np.zeros((M, M), dtype=np.float64)
     cell_map = np.empty(N, dtype=np.int32)
 
-    # Centered float64 quadratic distances & consistent K-dim isotropic log-det (O(N * q_use^2) sparse)
     z_mean = z_mean_pre if z_mean_pre is not None else np.mean(Z32, axis=0, dtype=np.float64)
     C64 = np.asarray(leaf_centroids, dtype=np.float64) - z_mean[None, :]
     c_norm2 = np.sum(C64 * C64, axis=1)
@@ -363,55 +447,34 @@ def _streaming_accumulate_cpu_serial(
     q_use = min(q_cand, M)
     for start in range(0, N, chunk):
         end = min(start + chunk, N)
-        Zc = Z32[start:end].astype(np.float64) - z_mean[None, :]
         nc = end - start
-        z_norm2 = np.sum(Zc * Zc, axis=1, keepdims=True)
-        d2 = np.maximum(z_norm2 + c_norm2[None, :] - 2.0 * (Zc @ C64.T), 0.0)
-        if q_use < M:
-            lp_all = log_prior[None, :] - d2 * inv_2var[None, :]
-            cand = np.argpartition(-lp_all, q_use - 1, axis=1)[:, :q_use]
-            row_idx = np.arange(nc)[:, None]
-            lp = lp_all[row_idx, cand]
-            lp -= np.max(lp, axis=1, keepdims=True)
-            probs = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
-            probs /= np.maximum(np.sum(probs, axis=1, keepdims=True), 1e-30)
-
-            ord_p = np.argsort(-probs, axis=1)
-            p_sorted = np.take_along_axis(probs, ord_p, axis=1)
-            c_sorted = np.take_along_axis(cand, ord_p, axis=1)
-            cs = np.cumsum(p_sorted, axis=1)
-            keep = np.zeros_like(p_sorted, dtype=bool)
-            keep[:, 0] = True
-            keep[:, 1:] = cs[:, :-1] < mass_cut
-            p_keep = np.where(keep, p_sorted, 0.0)
-            p_keep /= np.maximum(np.sum(p_keep, axis=1, keepdims=True), 1e-30)
-
-            cell_map[start:end] = c_sorted[:, 0].astype(np.int32)
-            wc = cell_weights[start:end]
-            dc = donor_codes[start:end]
-            # Exact O(nc * q_use^2) sparse CSR Gram + O(nc * q_use) bincount (zero dense nc x M buffer!)
-            indptr = np.arange(0, (nc + 1) * q_use, q_use, dtype=np.int32)
-            idx_flat = c_sorted.astype(np.int32, copy=False).ravel()
-            p_flat = p_keep.ravel()
+        wc = cell_weights[start:end]
+        dc = donor_codes[start:end]
+        p_out, c_sorted, keep, cell_hard = _soft_assign_chunk_cpu(
+            Z32[start:end], z_mean, C64, c_norm2, log_prior, inv_2var, q_use, M, mass_cut
+        )
+        cell_map[start:end] = cell_hard
+        if c_sorted is not None and keep is not None:
+            # Compact mass-cut CSR Gram + bincount (drops exact 0 entries -> bitwise identical!)
+            rows_k, cols_k = np.nonzero(keep)
+            p_flat = p_out[rows_k, cols_k]
+            idx_flat = c_sorted[rows_k, cols_k].astype(np.int32, copy=False)
+            pw_flat = wc[rows_k] * p_flat
+            indptr = np.empty(nc + 1, dtype=np.int32)
+            indptr[0] = 0
+            np.cumsum(keep.sum(axis=1), out=indptr[1:])
             P_csr = sp.csr_matrix((p_flat, idx_flat, indptr), shape=(nc, M))
-            Pw_csr = sp.csr_matrix(((p_keep * wc[:, None]).ravel(), idx_flat, indptr), shape=(nc, M))
+            Pw_csr = sp.csr_matrix((pw_flat, idx_flat, indptr), shape=(nc, M))
             G += (P_csr.T @ Pw_csr).toarray()
-            gid = np.repeat(dc.astype(np.int64), q_use) * M + idx_flat.astype(np.int64)
+            gid = dc[rows_k].astype(np.int64) * M + idx_flat.astype(np.int64)
             C_leaf += np.bincount(gid, weights=p_flat, minlength=D * M).reshape(D, M)
             C2_leaf += np.bincount(gid, weights=p_flat * p_flat, minlength=D * M).reshape(D, M)
         else:
-            lp = log_prior[None, :] - d2 * inv_2var[None, :]
-            cell_map[start:end] = np.argmax(lp, axis=1).astype(np.int32)
-            lp -= np.max(lp, axis=1, keepdims=True)
-            P_dense = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
-            P_dense /= np.maximum(np.sum(P_dense, axis=1, keepdims=True), 1e-30)
-            wc = cell_weights[start:end]
-            dc = donor_codes[start:end]
-            G += (P_dense.T * wc) @ P_dense
-            P2 = P_dense * P_dense
+            G += (p_out.T * wc) @ p_out
+            P2 = p_out * p_out
             for d in np.unique(dc):
                 md = dc == d
-                C_leaf[d] += np.sum(P_dense[md], axis=0)
+                C_leaf[d] += np.sum(p_out[md], axis=0)
                 C2_leaf[d] += np.sum(P2[md], axis=0)
 
     return C_leaf, C2_leaf, G, cell_map
@@ -467,34 +530,15 @@ def _streaming_accumulate_cuda(
             wc = w_gpu[start:end]
             dc = torch.as_tensor(donor_codes[start:end], dtype=torch.long, device=torch_dev)
 
-            z_norm2 = torch.sum(Zc * Zc, dim=1, keepdim=True)
-            d2 = torch.clamp(z_norm2 + c_norm2.unsqueeze(0) - 2.0 * (Zc @ C_t.T), min=0.0)
-
-            if q_use < M:
-                lp_all = log_prior.unsqueeze(0) - d2 * inv_2var.unsqueeze(0)
-                lp, cand = torch.topk(lp_all, k=q_use, dim=1, largest=True, sorted=False)
-                lp = lp - torch.amax(lp, dim=1, keepdim=True)
-                probs = torch.exp(torch.clamp(lp, min=-50.0)).to(torch.float64)
-                probs = probs / torch.clamp(torch.sum(probs, dim=1, keepdim=True), min=1e-30)
-
-                p_sorted, ord_p = torch.sort(probs, dim=1, descending=True)
-                c_sorted = torch.gather(cand, 1, ord_p)
-                cs = torch.cumsum(p_sorted, dim=1)
-                keep = torch.zeros_like(p_sorted, dtype=torch.bool)
-                keep[:, 0] = True
-                keep[:, 1:] = cs[:, :-1] < mass_cut
-                p_keep = torch.where(keep, p_sorted, torch.zeros_like(p_sorted))
-                p_keep = p_keep / torch.clamp(torch.sum(p_keep, dim=1, keepdim=True), min=1e-30)
-
-                cell_map[start:end] = c_sorted[:, 0].to(torch.int32).cpu().numpy()
+            p_out, c_sorted, cell_hard = _soft_assign_chunk_cuda(
+                Zc, C_t, c_norm2, log_prior, inv_2var, q_use, M, mass_cut
+            )
+            cell_map[start:end] = cell_hard.cpu().numpy()
+            if c_sorted is not None:
                 P_dense = torch.zeros((nc, M), dtype=torch.float64, device=torch_dev)
-                P_dense.scatter_(1, c_sorted, p_keep)
+                P_dense.scatter_(1, c_sorted, p_out)
             else:
-                lp = log_prior.unsqueeze(0) - d2 * inv_2var.unsqueeze(0)
-                cell_map[start:end] = torch.argmax(lp, dim=1).to(torch.int32).cpu().numpy()
-                lp = lp - torch.amax(lp, dim=1, keepdim=True)
-                P_dense = torch.exp(torch.clamp(lp, min=-50.0)).to(torch.float64)
-                P_dense = P_dense / torch.clamp(torch.sum(P_dense, dim=1, keepdim=True), min=1e-30)
+                P_dense = p_out
 
             G += (P_dense.T * wc) @ P_dense
             idx_expand = dc.unsqueeze(1).expand(nc, M)
@@ -549,30 +593,13 @@ def _project_leaf_values_streaming_serial(
             for start in range(0, N, chunk):
                 end = min(start + chunk, N)
                 Zc = torch.as_tensor(Z32[start:end], dtype=torch.float64, device=torch_dev) - z_mean_t.unsqueeze(0)
-                z_norm2 = torch.sum(Zc * Zc, dim=1, keepdim=True)
-                d2 = torch.clamp(z_norm2 + c_norm2.unsqueeze(0) - 2.0 * (Zc @ C_t.T), min=0.0)
-                if q_use < M:
-                    lp_all = log_prior.unsqueeze(0) - d2 * inv_2var.unsqueeze(0)
-                    lp, cand = torch.topk(lp_all, k=q_use, dim=1, largest=True, sorted=False)
-                    lp = lp - torch.amax(lp, dim=1, keepdim=True)
-                    probs = torch.exp(torch.clamp(lp, min=-50.0)).to(torch.float64)
-                    probs = probs / torch.clamp(torch.sum(probs, dim=1, keepdim=True), min=1e-30)
-                    p_sorted, ord_p = torch.sort(probs, dim=1, descending=True)
-                    c_sorted = torch.gather(cand, 1, ord_p)
-                    cs = torch.cumsum(p_sorted, dim=1)
-                    keep = torch.zeros_like(p_sorted, dtype=torch.bool)
-                    keep[:, 0] = True
-                    keep[:, 1:] = cs[:, :-1] < qm.mass_cut
-                    p_keep = torch.where(keep, p_sorted, torch.zeros_like(p_sorted))
-                    p_keep = p_keep / torch.clamp(torch.sum(p_keep, dim=1, keepdim=True), min=1e-30)
-                    V_cand = V_t[c_sorted]
-                    res_c = torch.sum(p_keep.unsqueeze(2) * V_cand, dim=1)
+                p_out, c_sorted, _ = _soft_assign_chunk_cuda(
+                    Zc, C_t, c_norm2, log_prior, inv_2var, q_use, M, qm.mass_cut
+                )
+                if c_sorted is not None:
+                    res_c = torch.sum(p_out.unsqueeze(2) * V_t[c_sorted], dim=1)
                 else:
-                    lp = log_prior.unsqueeze(0) - d2 * inv_2var.unsqueeze(0)
-                    lp = lp - torch.amax(lp, dim=1, keepdim=True)
-                    P_d = torch.exp(torch.clamp(lp, min=-50.0)).to(torch.float64)
-                    P_d = P_d / torch.clamp(torch.sum(P_d, dim=1, keepdim=True), min=1e-30)
-                    res_c = P_d @ V_t
+                    res_c = p_out @ V_t
                 out[start:end] = res_c.cpu().numpy()
     else:
         C64 = np.asarray(qm.leaf_centroids, dtype=np.float64) - z_mean[None, :]
@@ -582,35 +609,13 @@ def _project_leaf_values_streaming_serial(
         chunk = int(cpu_chunk_size)
         for start in range(0, N, chunk):
             end = min(start + chunk, N)
-            Zc = Z32[start:end].astype(np.float64) - z_mean[None, :]
-            nc = end - start
-            z_norm2 = np.sum(Zc * Zc, axis=1, keepdims=True)
-            d2 = np.maximum(z_norm2 + c_norm2[None, :] - 2.0 * (Zc @ C64.T), 0.0)
-            if q_use < M:
-                lp_all = log_prior[None, :] - d2 * inv_2var[None, :]
-                cand = np.argpartition(-lp_all, q_use - 1, axis=1)[:, :q_use]
-                row_idx = np.arange(nc)[:, None]
-                lp = lp_all[row_idx, cand]
-                lp -= np.max(lp, axis=1, keepdims=True)
-                probs = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
-                probs /= np.maximum(np.sum(probs, axis=1, keepdims=True), 1e-30)
-                ord_p = np.argsort(-probs, axis=1)
-                p_sorted = np.take_along_axis(probs, ord_p, axis=1)
-                c_sorted = np.take_along_axis(cand, ord_p, axis=1)
-                cs = np.cumsum(p_sorted, axis=1)
-                keep = np.zeros_like(p_sorted, dtype=bool)
-                keep[:, 0] = True
-                keep[:, 1:] = cs[:, :-1] < qm.mass_cut
-                p_keep = np.where(keep, p_sorted, 0.0)
-                p_keep /= np.maximum(np.sum(p_keep, axis=1, keepdims=True), 1e-30)
-                V_cand = V[c_sorted]
-                out[start:end] = np.einsum("ij,ijk->ik", p_keep, V_cand)
+            p_out, c_sorted, _, _ = _soft_assign_chunk_cpu(
+                Z32[start:end], z_mean, C64, c_norm2, log_prior, inv_2var, q_use, M, qm.mass_cut
+            )
+            if c_sorted is not None:
+                out[start:end] = np.einsum("ij,ijk->ik", p_out, V[c_sorted])
             else:
-                lp = log_prior[None, :] - d2 * inv_2var[None, :]
-                lp -= np.max(lp, axis=1, keepdims=True)
-                P_d = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
-                P_d /= np.maximum(np.sum(P_d, axis=1, keepdims=True), 1e-30)
-                out[start:end] = P_d @ V
+                out[start:end] = p_out @ V
 
     return out[:, 0] if squeeze else out
 
@@ -722,7 +727,7 @@ def build_quantized_manifold(
     iso0 = max(float(np.trace(cov0)) / max(K, 1), 1e-12)
     keff0 = _effective_rank(cov0, K)
     nodes: list[TreeNode] = [
-        TreeNode(node_id=0, parent=-1, depth=0, indices=root_idx, mass=m0, n_eff_node=ne0, centroid=mu0, iso_var=iso0, k_eff=keff0, n_cells=N)
+        TreeNode(node_id=0, parent=-1, indices=root_idx, mass=m0, n_eff_node=ne0, centroid=mu0, iso_var=iso0, k_eff=keff0, n_cells=N)
     ]
     queue: list[tuple[int, np.ndarray]] = [(0, cov0)]
 
@@ -770,7 +775,10 @@ def build_quantized_manifold(
                     e_p = min(s_p + 262144, n_loc)
                     left_mask[s_p:e_p] = (((Z_gpu[idx_t[s_p:e_p]].to(torch.float64) - cent_t64) @ ax_best64) <= best_cut).cpu().numpy()
         else:
-            projs = (Z32[node.indices].astype(np.float64) - node.centroid[None, :]) @ axes_mat.astype(np.float64)
+            project_x = Z32[node.indices].astype(np.float64)
+            project_x -= node.centroid[None, :]
+            projs = project_x @ axes_mat.astype(np.float64)
+            del project_x
             wi_node = w[node.indices]
             best_bic = -np.inf
             best_axis = None
@@ -801,12 +809,10 @@ def build_quantized_manifold(
         idR = idL + 1
         node.left = idL
         node.right = idR
-        node.split_axis = best_axis
-        node.split_thresh = best_cut
         node.indices = None
 
-        nodes.append(TreeNode(node_id=idL, parent=nid, depth=node.depth + 1, indices=idx_L, mass=mL, n_eff_node=neL, centroid=muL, iso_var=isoL, k_eff=keffL, n_cells=len(idx_L)))
-        nodes.append(TreeNode(node_id=idR, parent=nid, depth=node.depth + 1, indices=idx_R, mass=mR, n_eff_node=neR, centroid=muR, iso_var=isoR, k_eff=keffR, n_cells=len(idx_R)))
+        nodes.append(TreeNode(node_id=idL, parent=nid, indices=idx_L, mass=mL, n_eff_node=neL, centroid=muL, iso_var=isoL, k_eff=keffL, n_cells=len(idx_L)))
+        nodes.append(TreeNode(node_id=idR, parent=nid, indices=idx_R, mass=mR, n_eff_node=neR, centroid=muR, iso_var=isoR, k_eff=keffR, n_cells=len(idx_R)))
         queue.append((idL, covL))
         queue.append((idR, covR))
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import math
+import warnings
 import numpy as np
 import pandas as pd
 import patsy
@@ -417,12 +418,8 @@ class NullOnlyFit:
     mu0: np.ndarray           # (D, M)
     W0: np.ndarray            # (D, M)
     score_resid: np.ndarray   # (D, M) exact Laplace score s_dm = u_hat / sigma2_0
-    ss0: np.ndarray           # (M,)
     sigma2_0: np.ndarray      # (M,)
     phi_min: np.ndarray       # (M,) W0-weighted QuasiPoisson variance floor
-    d0: float
-    s02: float
-    df_full: float            # D - P
     df_total: np.ndarray      # (M,) = d0 + (D - P)
     u_resid: np.ndarray       # (D, M) strictly contrast-blind HC2-corrected null latent residuals
 
@@ -459,29 +456,47 @@ def fit_null_only_batch(
 
     # Uniform damped PQL/IRLS loop (zero iteration-indexed regime switch!)
     prev_dev = np.inf
-    for it in range(16):
+    converged = False
+    for _ in range(500):
         mu0 = np.maximum(np.exp(eta), 1e-8)
         W0 = 1.0 / (sigma2_0[None, :] + kappa / mu0)
         z_work = eta - off + np.clip((C - mu0) / mu0, -10.0, 10.0)
-        beta_new, XtWX0 = _batched_wls(X0, W0, z_work, ridge=1e-7)
+        sw = np.sqrt(W0).T                                       # (M, D)
+        Aw = sw[:, :, None] * X0[None, :, :]                     # (M, D, P0)
+        U_w, s_w, Vt_w = np.linalg.svd(Aw, full_matrices=False)
+        tol_s = max(D, P0) * np.finfo(np.float64).eps * np.maximum(s_w[:, :1], 1e-30)
+        keep_s = s_w > tol_s
+        inv_s = np.where(keep_s, 1.0 / np.where(keep_s, s_w, 1.0), 0.0)
+        Ut_y = np.einsum("mdr,md->mr", U_w, sw * z_work.T)
+        beta_new = np.einsum("mrp,mr->mp", Vt_w, Ut_y * inv_s)
+        prev_eta = eta
         beta0 = 0.7 * beta_new + 0.3 * beta0
-        eta = np.clip(off + X0 @ beta0.T, -18.0, 18.0)
+        eta = np.clip(off + X0 @ beta0.T, -12.0, 18.0)
+        step_b = float(np.max(np.abs(eta - prev_eta)))
         mu0 = np.maximum(np.exp(eta), 1e-8)
 
-        XtWX0_inv = np.linalg.inv(XtWX0)
-        h0 = np.clip(np.einsum("dp,mpq,dq->dm", X0, XtWX0_inv, X0, optimize=True) * W0, 0.0, 0.90)
+        U_keep = U_w * keep_s[:, None, :]
+        h0 = np.clip(np.sum(U_keep * U_keep, axis=2).T, 0.0, 0.90)
         rel = (C - mu0) / mu0
         pois_var = kappa / mu0
         denom_h = np.maximum(1.0 - h0, 0.1)
-        # Exact Fisher-scoring inverse-variance weight W0^2 (prevents structural-zero mu0<<1 donors from crushing sigma2_0)
         excess = rel * rel / denom_h - pois_var
         w_mom = W0 * W0
-        sigma2_0 = np.clip(np.sum(w_mom * excess, axis=0) / np.maximum(np.sum(w_mom, axis=0), 1e-30), 0.0, 4.0)
+        s2_new = np.clip(np.sum(w_mom * excess, axis=0) / np.maximum(np.sum(w_mom, axis=0), 1e-30), 0.0, 4.0)
+        step_s = float(np.max(np.abs(s2_new - sigma2_0)))
+        sigma2_0 = 0.5 * s2_new + 0.5 * sigma2_0
 
         dev = float(np.mean(W0 * rel * rel))
-        if abs(prev_dev - dev) < 1e-6 * max(prev_dev, 1.0):
+        if step_b < 1e-10 and step_s < 1e-10 and abs(prev_dev - dev) < 1e-10 * max(prev_dev, 1.0):
+            converged = True
             break
         prev_dev = dev
+    if not converged:
+        warnings.warn(
+            "Null GLMM PQL did not reach 1e-10 fixed-point tolerance within 500 iterations.",
+            UserWarning,
+            stacklevel=3,
+        )
 
     # Unified Smyth EB moderation of null biological dispersion
     s2_for_eb = np.maximum(sigma2_0, 1e-4)
@@ -522,12 +537,8 @@ def fit_null_only_batch(
         mu0=mu0,
         W0=W0,
         score_resid=score_resid,
-        ss0=ss0,
         sigma2_0=sigma2_0,
         phi_min=phi_min,
-        d0=d0,
-        s02=s02,
-        df_full=df_full,
         df_total=df_total,
         u_resid=u_resid,
     )
