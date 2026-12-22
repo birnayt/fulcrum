@@ -26,6 +26,7 @@ It handles real clinical designs: multiple covariates, splines, 3+ level omnibus
 - **Majority expansion (>50%) & bimodal gauges (Wilk COVID):** When >50% of populations shift together, proportions cannot fix the reference. Fulcrum warns when `reference_weight_share < 0.5` and reports `alt_reference_lfc_shift`; on Wilk (share 0.005–0.14), the warning fires every run and the mode flips across host PCA builds (+0.74/19% vs -0.86..-1.19/38–45%).
 - **Disconnected-stack gauge & float32 shift sensitivity:** Appending an unchanged cohort B beside an expanding cohort A shifts the joint gauge while keeping B at 0 false calls. Symmetric 7-start EM hits 0 flips across 8 orientations on Dann/Rare (0–4 on Kong, 0–96 on Wilk), though arbitrary float32 shifts or rescalings can still flip up to 12% of cells on Wilk (0 on Dann/Kong).
 - **Remaining Monte Carlo variance on very large designs (> 4,000 orbits):** Self-stopping cuts Rare dataset 5 10-seed flips from 8.0% to **0.02%** (7/28,455) and Perez 1.26M 3-seed flips from 0.41% to **0.31%** (3,898/1,263,676); Stephenson 10-seed flips are **0.18%** (107/59,873).
+- **Depth-confounded embeddings (issue #9):** abundance calls assume a depth-invariant upstream embedding; under 3x one-arm thinning on Kang 2018 controls, residual meniscus-sc 0.8.1 shift calls cells in 2/5 splits by default (62 of 12,315 on seed 0 vs 1,010 unaligned and 4,349 on Scanpy PCA) and 3/5 with donor blocking (400; 0 state/gene calls on raw counts).
 
 ## Why Fulcrum?
 
