@@ -87,6 +87,28 @@ def _bare_nominal_col(expr: str) -> str | None:
     return _extract_q_col(body)
 
 
+def _scale_norm_col(col: np.ndarray) -> np.ndarray:
+    """Affine-normalize a 1D finite column to [0, 1] by its span (ignoring ULP rounding on constant columns)."""
+    arr = np.asarray(col, dtype=np.float64)
+    lo = float(np.min(arr))
+    span = float(np.max(arr)) - lo
+    if span <= 1e-12 * max(float(np.max(np.abs(arr))), 1.0):
+        return np.zeros_like(arr)
+    return (arr - lo) / span
+
+
+def _is_binary_numeric_col(col: np.ndarray) -> bool:
+    """Return True iff a 1D finite design column has exactly two distinct values (scale-invariant)."""
+    arr = np.asarray(col, dtype=np.float64)
+    if arr.ndim != 1 or arr.size < 2 or not np.all(np.isfinite(arr)):
+        return False
+    lo = float(np.min(arr))
+    span = float(np.max(arr)) - lo
+    if span <= 1e-12 * max(float(np.max(np.abs(arr))), 1.0):
+        return False
+    return int(np.unique(np.round((arr - lo) / span, 9)).size) == 2
+
+
 def build_design_matrix(
     sample_meta: pd.DataFrame,
     design: str,
@@ -169,19 +191,22 @@ def build_design_matrix(
         col_names = [contrast_label] + [f"_nuis_{k}" for k in range(P - 1)]
         target_cols = [0]
         nz_c = np.where(np.abs(c_vec) > 1e-12)[0]
-        target_is_cat = all(col_is_cat[j] for j in nz_c)
+        target_is_cat = all(col_is_cat[j] for j in nz_c) or _is_binary_numeric_col(X[:, 0])
         # Keep nuisance-row strata iff every stratum either carries zero residual contrast weight
         # or contains at least two distinct target values (guarantees no target level is ever isolated
         # into its own stratum in WFR pullback or Stage-1 offsets, across 3+-level, cross-term, and
         # interaction-term contrasts alike).
         batch_strata = None
-        if all(col_is_cat) and P >= 2:
-            keys = [tuple(np.round(X[d, 1:], 6)) for d in range(D)]
+        nz_set = set(int(j) for j in nz_c)
+        nuis_all_cat = all(col_is_cat[j] for j in range(P) if j not in nz_set)
+        if (all(col_is_cat) or (target_is_cat and nuis_all_cat)) and P >= 2:
+            X_nuis_n = np.column_stack([_scale_norm_col(X[:, j]) for j in range(1, P)])
+            keys = [tuple(np.round(X_nuis_n[d], 6)) for d in range(D)]
             keys_arr = np.empty(len(keys), dtype=object)
             keys_arr[:] = keys
             _, cand_strata = np.unique(keys_arr, return_inverse=True)
             cand_strata = cand_strata.astype(np.int32)
-            x_t = X[:, 0]
+            x_t = _scale_norm_col(X[:, 0])
             Q0, _, _ = np.linalg.svd(X[:, 1:], full_matrices=False)
             x_res = x_t - Q0 @ (Q0.T @ x_t)
             safe_strata = True
@@ -242,7 +267,7 @@ def build_design_matrix(
             contrast_label = contrast if len(target_cols) > 1 else col_names[target_cols[0]]
 
     target_set = set(target_cols)
-    target_is_cat = all(col_is_cat[j] for j in target_cols)
+    target_is_cat = all(col_is_cat[j] for j in target_cols) or (len(target_cols) == 1 and _is_binary_numeric_col(X[:, target_cols[0]]))
 
     if target_is_cat and len(target_cols) > 1:
         # Canonicalize only bare nominal targets (x, Q('x'), C(x), C(Q('x')))
@@ -305,12 +330,18 @@ def build_design_matrix(
         if len(nuis_cols) == 0:
             batch_strata = np.zeros(D, dtype=np.int32)
         else:
-            keys = [tuple(np.round(X[d, nuis_cols], 6)) for d in range(D)]
+            X_nuis_n = np.column_stack([_scale_norm_col(X[:, j]) for j in nuis_cols])
+            keys = [tuple(np.round(X_nuis_n[d], 6)) for d in range(D)]
             keys_arr = np.empty(len(keys), dtype=object); keys_arr[:] = keys
             _, batch_strata = np.unique(keys_arr, return_inverse=True)
             batch_strata = batch_strata.astype(np.int32)
     else:
         batch_strata = None
+
+    if batch_strata is not None and target_is_cat and (D - int(np.linalg.matrix_rank(X))) >= 1:
+        _tt = np.column_stack([_scale_norm_col(X[:, j]) for j in target_cols])
+        if all(float(np.max(np.ptp(_tt[batch_strata == _s], axis=0))) < 1e-6 for _s in np.unique(batch_strata)):
+            batch_strata = None
 
     # Exact target-identifiability rank check (catches nested collinear designs like ~ condition + patient)
     # while cleanly pruning redundant nuisance-only columns (e.g. collinear batch/species indicators) via pivoted QR!

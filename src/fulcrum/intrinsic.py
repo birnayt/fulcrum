@@ -1221,7 +1221,18 @@ def test_intrinsic_state_shift(
     tset = set(tcols)
     nuis_cols = [j for j in range(X_design.shape[1]) if j not in tset]
     X0 = X_design[:, nuis_cols]
+    if X0.shape[1] > 0:
+        _x0_m = np.max(np.abs(X0), axis=0)
+        _x0_s = np.where((_x0_m > 0.0) & (_x0_m != 1.0), _x0_m, 1.0)
+        if np.any(_x0_s != 1.0):
+            X0 = X0 / _x0_s[None, :]
     Xp_obs = X_design[:, tcols]  # (D, q)
+    x_scale_1dof = 1.0
+    if q == 1:
+        _xsp = float(np.max(Xp_obs[:, 0]) - np.min(Xp_obs[:, 0]))
+        if _xsp > 0.0 and _xsp != 1.0:
+            x_scale_1dof = _xsp
+            Xp_obs = Xp_obs / x_scale_1dof
 
     has_blocks = sample_blocks is not None
     if has_blocks:
@@ -1762,7 +1773,7 @@ def test_intrinsic_state_shift(
         cell_sig=cell_sig,
         cell_shift_mag=cell_shift_mag,
         gene_tstat=gene_best_t,
-        gene_lfc=gene_best_lfc,
+        gene_lfc=(gene_best_lfc / x_scale_1dof if x_scale_1dof != 1.0 else gene_best_lfc),
         gene_pval=gene_pval,
         gene_fdr=gene_fdr,
         q_star=float(alpha),

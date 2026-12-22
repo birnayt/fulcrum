@@ -11,9 +11,25 @@ from .gauge import stage2_asymmetric_eb_gauge_batch, _cauchy_mode_batch, _multiv
 from .gauge import stage2_omnibus_eb_vec
 
 
+def _scale_norm_mat(arr: np.ndarray) -> np.ndarray:
+    """Column-wise affine-normalize a 1D or 2D finite array to [0, 1] (ignoring ULP rounding on constant columns)."""
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim == 1:
+        lo = float(np.min(a))
+        sp = float(np.max(a)) - lo
+        return np.zeros_like(a) if sp <= 1e-12 * max(float(np.max(np.abs(a))), 1.0) else (a - lo) / sp
+    out = np.zeros_like(a)
+    for j in range(a.shape[1]):
+        lo = float(np.min(a[:, j]))
+        sp = float(np.max(a[:, j])) - lo
+        if sp > 1e-12 * max(float(np.max(np.abs(a[:, j]))), 1.0):
+            out[:, j] = (a[:, j] - lo) / sp
+    return out
+
+
 def _encode_target_rows(x_target: np.ndarray) -> np.ndarray:
-    """Encode 1D or 2D categorical target rows into integer level codes."""
-    arr = np.asarray(x_target, dtype=np.float64)
+    """Encode 1D or 2D categorical target rows into scale-invariant integer level codes."""
+    arr = _scale_norm_mat(x_target)
     if arr.ndim == 1:
         _, inv = np.unique(np.round(arr, 6), return_inverse=True)
         return inv.astype(np.int64)
@@ -134,7 +150,7 @@ def exact_permutation_space_info(
 
     neg_sym = False
     if is_1d and total >= 2:
-        u1 = U_base[:, 0]
+        u1 = _scale_norm_mat(U_base[:, 0])
         if len(np.unique(np.round(u1, 6))) >= 2:
             m_u = float(np.mean(u1))
             neg_sym = True
@@ -235,12 +251,14 @@ class StratifiedPermutationStream:
         self.exact_complete = self.b_nontrivial <= 0
 
     def _canon_key(self, U_arr: np.ndarray) -> tuple:
+        Un = _scale_norm_mat(U_arr)
         if self.neg_symmetric:
-            u = U_arr[:, 0]
+            u = Un[:, 0]
+            m_u = float(np.mean(u))
             k1 = tuple(np.round(u, 6).tolist())
-            k2 = tuple(np.round(2.0 * self.mean_u - u, 6).tolist())
+            k2 = tuple(np.round(2.0 * m_u - u, 6).tolist())
             return k1 if k1 <= k2 else k2
-        return tuple(np.round(U_arr.ravel(), 6).tolist())
+        return tuple(np.round(Un.ravel(), 6).tolist())
 
     def _enumerate_remaining(self) -> np.ndarray:
         t_codes = _encode_target_rows(self.U_base)
@@ -1049,7 +1067,18 @@ def run_exchangeable_da_inference(
     tset = set(tcols)
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
+    if X0.shape[1] > 0:
+        _x0_m = np.max(np.abs(X0), axis=0)
+        _x0_s = np.where((_x0_m > 0.0) & (_x0_m != 1.0), _x0_m, 1.0)
+        if np.any(_x0_s != 1.0):
+            X0 = X0 / _x0_s[None, :]
     Xp_obs = X[:, tcols]  # (D, q)
+    x_scale_1dof = 1.0
+    if q == 1:
+        _xsp = float(np.max(Xp_obs[:, 0]) - np.min(Xp_obs[:, 0]))
+        if _xsp > 0.0 and _xsp != 1.0:
+            x_scale_1dof = _xsp
+            Xp_obs = Xp_obs / x_scale_1dof
     P0 = X0.shape[1]
     df_full = max(float(D - X.shape[1]), 1.0)
 
@@ -1347,8 +1376,9 @@ def run_exchangeable_da_inference(
     # Degenerate discrete design with 0 non-trivial orbits (e.g. 1-vs-1)
     if use_perm and b_nontrivial == 0:
         ones_m = np.ones(M, dtype=np.float64)
+        inv_xs0 = (1.0 / x_scale_1dof) if x_scale_1dof != 1.0 else 1.0
         return {
-            "c_hat": c_hat,
+            "c_hat": float(c_hat) * inv_xs0,
             "pi0_hat": pi0_hat,
             "lam_sure": lam_obs,
             "q_star": float(alpha),
@@ -1360,10 +1390,10 @@ def run_exchangeable_da_inference(
             "mc_se_q": 0.0,
             "mc_se_lfdr": 0.0,
             "n_draws_capped": False,
-            "leaf_beta_raw": leaf_beta_raw,
-            "leaf_beta_eb": leaf_beta_eb_smooth,
-            "leaf_beta_eb_vec": leaf_beta_eb_vec,
-            "leaf_se": leaf_se,
+            "leaf_beta_raw": leaf_beta_raw * inv_xs0,
+            "leaf_beta_eb": leaf_beta_eb_smooth * inv_xs0,
+            "leaf_beta_eb_vec": leaf_beta_eb_vec * inv_xs0,
+            "leaf_se": leaf_se * inv_xs0,
             "leaf_pval": ones_m,
             "leaf_fdr": ones_m.copy(),
             "leaf_lfdr": ones_m.copy(),
@@ -1432,6 +1462,20 @@ def run_exchangeable_da_inference(
         except ImportError:
             _cuda_ctx = None
 
+    # Precompute nuisance-residualized observed contrast subspace for q > 1 permutation tie matching
+    # (eliminates floating-point rounding drift when relabeling singleton-donor arms preserves the exact subspace)
+    _U_xp_obs_q = None
+    _Q0_nuis_q = None
+    if use_perm and q > 1:
+        if P0 > 0:
+            _Q0_nuis_q, _ = np.linalg.qr(X0, mode="reduced")
+            _Xp_res0 = Xp_obs - _Q0_nuis_q @ (_Q0_nuis_q.T @ Xp_obs)
+        else:
+            _Xp_res0 = Xp_obs
+        _u0, _s0, _ = np.linalg.svd(_Xp_res0, full_matrices=False)
+        if _s0.size >= q and float(_s0[q - 1]) > 1e-10 * max(float(_s0[0]), 1.0):
+            _U_xp_obs_q = _u0[:, :q]
+
     def _eval_perm_chunk_cpu(x_chunk: np.ndarray) -> np.ndarray:
         nb = x_chunk.shape[0]
         r0_b = np.broadcast_to(r0_obs[None, :, :], (nb, D, M))
@@ -1446,7 +1490,17 @@ def run_exchangeable_da_inference(
             )
             del Psi_b
             return -student_t.logsf(np.maximum(t_leaf_b, t_sure_b), df=df_b)
-        return _eval_omnibus_block(x_chunk, r0_b, sr_b, cached_design=None)
+        out_q = _eval_omnibus_block(x_chunk, r0_b, sr_b, cached_design=None)
+        if _U_xp_obs_q is not None:
+            for bi in range(nb):
+                xb_i = x_chunk[bi]
+                if _Q0_nuis_q is not None:
+                    xb_i = xb_i - _Q0_nuis_q @ (_Q0_nuis_q.T @ xb_i)
+                _ub, _sb, _ = np.linalg.svd(xb_i, full_matrices=False)
+                if _sb.size >= q and float(_sb[q - 1]) > 1e-10 * max(float(_sb[0]), 1.0):
+                    if float(np.sum((_ub[:, :q].T @ _U_xp_obs_q) ** 2)) >= float(q) - 1e-10:
+                        out_q[bi] = obs_max_abs
+        return out_q
 
     def _eval_and_ingest_perm(draws_arr: np.ndarray) -> None:
         n_tot = draws_arr.shape[0]
@@ -1613,6 +1667,16 @@ def run_exchangeable_da_inference(
     else:
         ref_weight_share = float(pi0_hat)
         alt_ref_lfc_shift = None
+
+    if x_scale_1dof != 1.0:
+        inv_xs = 1.0 / x_scale_1dof
+        c_hat = float(c_hat) * inv_xs
+        leaf_beta_raw = leaf_beta_raw * inv_xs
+        leaf_beta_eb_smooth = leaf_beta_eb_smooth * inv_xs
+        leaf_beta_eb_vec = leaf_beta_eb_vec * inv_xs
+        leaf_se = leaf_se * inv_xs
+        if alt_ref_lfc_shift is not None:
+            alt_ref_lfc_shift = float(alt_ref_lfc_shift) * inv_xs
 
     return {
         "c_hat": c_hat,

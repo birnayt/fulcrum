@@ -1,4 +1,4 @@
-# Fulcrum (v0.11.0)
+# Fulcrum (v0.11.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf)
 
@@ -12,14 +12,20 @@ Fulcrum asks two questions of every region of a single-cell manifold: did these 
 
 It handles real clinical designs: multiple covariates, splines, 3+ level omnibus tests, arbitrary linear contrasts, and repeated biopsies or timepoints via `block_key`.
 
-## What's new in v0.11.0
+## What's new in v0.11.1
+
+- **Scale-invariant binary numeric target coding (`glmm.py`, `calibration.py`, `intrinsic.py`):** Binary numeric targets (0/1, 0/5, 0/1e-9) now match A/B exact permutations (paired nulls 93→**38**, 65→**40**, 92→**52**, 61→**52** per 1,000; 24 donors + 4 text covariates 17→**9**/200; abstains where exact `p_min > 0.05` such as 3-vs-3; numeric 0/1 nuisance covariates stay on bootstrap).
+- **Named interaction contrasts (`glmm.py`):** Drops degenerate zero-variation strata on named interaction contrasts (`~ treat * post`, `contrast="treat:post"`), restoring planted interaction detection for both 0/1 and text labels (20/20 vs 0/20 text in v0.11.0; 7/100 null rate).
+- **Abundance omnibus subspace tie matching (`calibration.py`):** Applies nuisance-residualized contrast-subspace tie matching to `q >= 2` abundance permutations, cutting 4-1-1 3x-heteroscedastic false calls 117→**21** per 1,000 and cell-order flips 82→**0** (6-1-1 flips 7→**0**; closes the tie-tolerance cliff, 16 tracked open cliffs remain).
+
+### Earlier v0.11.0 highlights
 
 - **Converged unregularized SVD null GLMM:** Replaces the fixed 16-step ridged loop with a converged weighted thin-SVD solver. Cuts equal-proportion depth-cloud false calls 26/32 → **0/32** (and non-saturated 6/8 → **0/8**), cuts Wilk permutation false cells 9,023 → **128**, lifts Rare AUPRC to **0.657**, and lifts Dann AUPRC to **0.903** (TPR 0.779, FDP 0.122 → 0.174).
 - **Null-pool trim removed in state testing:** Deletes local-coincidence draw exclusion (which inflated 4-species localized 3-vs-3 nulls to 25/200) and applies unified attainable-q Langsrud rotation per HC2-estimable localized leaf with a `UserWarning`, dropping 4-species nulls 25/200 → **1/200** (0.5%).
 - **542 MiB lower 32-core CPU peak RAM & faster CSR scans:** Unified in-place soft-assignment slabs and early buffer releases drop Perez 1.26M CPU peak memory 3.95 → **3.42 GiB** at 98 s wall parity (exact 538,827 calls), while 4,096-row CSR `reduceat` saves 232–782 MB on expression scans.
 - **Cleaner core & full constant audit:** Deleted four unused internal helpers and dead fields, added `UserWarning` on exposure library-size fallbacks, clarified `da_score` is ranking-only (use `da_sig`/`da_fdr` for calls), and empirically swept all remaining constants (16 tracked open cliffs, 2 closed).
 
-## Known issues (0.11.0)
+## Known issues (0.11.1)
 
 - **Equal-proportion depth clouds (fixed in v0.11.0):** Converged unregularized weighted-SVD null GLMM eliminates false calls across equal-proportion unequal-depth clouds (0/32 forward, 0/32 reverse, 0/8 non-saturated `~ batch + sex + group`) (sampled 1:64 multinomial depth clouds remain 39/200 on the original fixture and 28/200 on a second fixture, unchanged from v0.10.0).
 - **Localized 3-vs-3 state nulls (fixed in v0.11.0):** Removing local-coincidence draw trimming cut 4-species 3-vs-3 null FWER 25/200 (12.5%) → **1/200** (0.5%) while recovering **61.1%** state / **394** default genes on Hagai 2018 (`allow_non_count=True`).
@@ -28,7 +34,8 @@ It handles real clinical designs: multiple covariates, splines, 3+ level omnibus
 - **Ranking vs calling:** `da_score` is a continuous ranking score (non-zero even on nulls with 0 called cells); always use `da_sig` or `da_fdr` to call significance.
 - **Depth-confounded embeddings (issue #9):** under 3x one-arm thinning on Kang 2018 controls, residual meniscus-sc 0.8.1 shift calls cells in 2/5 splits by default (102 of 12,315 on seed 0 vs 1,054 unaligned, 4,360 Scanpy PCA) and 3/5 with panbiota blocking (387; direct block_key 388 vs v0.10.0 31). Raw-count state on seed 0: 0 default, 26 with block_key; 0 genes.
 - **Asymmetric donor variance on raw counts:** when one group has much higher cross-donor variance across most genes, default median-of-ratios exposure normalization inflates state false calls (46/100 in a simulated 8-vs-8 null vs 8/100 with `exposure_norm="none"`; same in v0.10.0).
-- **Two-group conditions coded as numeric 0/1:** in 1,000 null simulations with 6 to 8 paired donors, 9.2 to 9.3% of runs called false abundance changes (6.1 to 6.5% with donor blocking), versus 3.8 to 5.2% with text labels (same in v0.10.0). Use text labels (for example A/B).
+- **Binary numeric 0/1 target coding, interactions, and `q >= 2` tie flips (fixed in v0.11.1):** Binary numeric target conditions now match A/B labels (93→38, 65→40, 92→52, 61→52 per 1,000; numeric 0/1 nuisance covariates stay on bootstrap — use text labels for stratification), named `treat:post` contrasts work for both codings, and 4-1-1 flips drop 82→0/1,000.
+- **Single-donor omnibus groups under 3x heteroscedasticity:** In 3-group abundance nulls with 3x larger spread in single-donor arms, false-call rates remain elevated on 6-1-1 (62/200) and 5-2-1 (18/200) despite 0 cell-order flips.
 
 ## Why Fulcrum?
 
@@ -153,7 +160,7 @@ Comparing published PyPI baselines (`fulcrum-sc==0.8.1` and 0.8.0, CPU) beside s
 
 ---
 
-Figures and tables below label each measurement by release (91/91 H100 CUDA and 88/3/0 torch-blocked CPU CI tests on **Fulcrum v0.11.0**).
+Figures and tables below label each measurement by release (106/106 H100 CUDA and 103/3/0 clean Python 3.12 CPU CI tests on **Fulcrum v0.11.1**; v0.11.0 figures and q=1 tables are bit-identical on v0.11.1).
 
 - **Independent 56-scenario multi-cohort benchmark:** v0.9.0 #1 non-oracle AUROC **0.738** (AUPRC 0.482, 0/12 nulls, 1/60 FWER, 0.0018 5-seed flips; beats miloR 0.205, CNA 0.275); v0.10.0 `da_score` scored **0.484** AUPRC / 0.707 AUROC vs `da_neglog10_p` 0.480 / 0.734.
 - **36-scenario open multi-cohort ranking (v0.11.0):** Mean AUPRC **0.737** (same-host v0.10.0: 0.726; R2 rare 0.508 → **0.538**, R3 gradient 0.325 → **0.360**, 3-vs-3 **0.946**), ahead of propeller (0.659) and edgeR (0.663).
@@ -233,7 +240,7 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 
 <details><summary>Fixed internal constants</summary>
 
-Fulcrum exposes zero dataset-specific tuning knobs. All fixed algorithmic conventions in `src/fulcrum/` are listed below (16 empirically audited open cliffs tracked for further canonicalization; 2 closed in v0.11.0; 12 additional static constants empirically verified flat), plus routine floating-point floors (1e-12 / 1e-30) and standard count conventions (+0.5 pseudo-count, quasi-Poisson dispersion >= 1).
+Fulcrum exposes zero dataset-specific tuning knobs. Fixed conventions in `src/fulcrum/` are listed below (16 audited open cliffs tracked for further canonicalization; q >= 2 tie-tolerance cliff closed in v0.11.1), alongside routine numerical floors (1e-12 / 1e-30) and standard count conventions.
 
 | Module | Fixed constants | Role |
 |---|---|---|
@@ -253,7 +260,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.11.0},
+  version = {0.11.1},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

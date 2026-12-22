@@ -3648,3 +3648,174 @@ def test_v011_three_level_4_1_1_omnibus_subspace_tie():
         r = fl.fit(a, design="~ cond + stratum", sample_key="sample", block_key="patient", contrast="cond", align="none", test_intrinsic=True, allow_non_count=True, seed=0, device="cpu")
         hits += int(r.state_sig.any())
     assert hits <= 1, f"3-level 4-1-1 blocked omnibus null inflated: {hits}/15"
+
+
+
+def test_v0111_numeric_binary_01_target_scale_invariant():
+    """2-level numeric target conditions (0/1, 0/5, 0/1e-9, contrast=[0,1]) match A/B under exact stratified permutation while numeric 0/1 nuisance covariates stay on bootstrap."""
+    rg = np.random.default_rng(123)
+    cents = rg.normal(0, 1, (4, 6))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    Zl, dl = [], []
+    for d in range(12):
+        p = np.array([0.45, 0.2, 0.2, 0.15]) if d >= 6 else np.array([0.15, 0.3, 0.3, 0.25])
+        ass = rg.choice(4, 180, p=p)
+        Zl.append((cents[ass] + rg.normal(0, 1, (180, 6))).astype(np.float32))
+        dl.append(np.full(180, f"D{d:02d}"))
+    Z = np.vstack(Zl)
+    dla = np.concatenate(dl)
+    idx = [f"D{d:02d}" for d in range(12)]
+    b_cat = pd.Categorical(["B0", "B1"] * 6)
+    m_ab = pd.DataFrame({"c": pd.Categorical(["A"] * 6 + ["B"] * 6, categories=["A", "B"]), "b": b_cat}, index=idx)
+    m_01 = pd.DataFrame({"c": np.array([0.0] * 6 + [1.0] * 6), "b": b_cat}, index=idx)
+    m_05 = pd.DataFrame({"c": np.array([0.0] * 6 + [5.0] * 6), "b": b_cat}, index=idx)
+    m_1e9 = pd.DataFrame({"c": np.array([0.0] * 6 + [1e-9] * 6), "b": b_cat}, index=idx)
+
+    r_ab = fl.fit_arrays(Z, dla, m_ab, design="~ c + b", contrast="c[T.B]", align="none", test_intrinsic=False, seed=0, device="cpu")
+    r_01 = fl.fit_arrays(Z, dla, m_01, design="~ c + b", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
+    r_05 = fl.fit_arrays(Z, dla, m_05, design="~ c + b", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
+    r_1e9 = fl.fit_arrays(Z, dla, m_1e9, design="~ c + b", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
+    r_vec = fl.fit_arrays(Z, dla, m_01, design="~ c + b", contrast=[0.0, 0.0, 1.0], align="none", test_intrinsic=False, seed=0, device="cpu")
+
+    for r_ in (r_01, r_05, r_1e9, r_vec):
+        assert r_.calibration_regime == "exact_stratified_permutation"
+        assert np.array_equal(r_ab.da_sig, r_.da_sig)
+        assert float(np.max(np.abs(r_ab.da_fdr - r_.da_fdr))) < 1e-12
+    assert float(np.max(np.abs(r_01.da_lfc - 5.0 * r_05.da_lfc))) < 1e-4
+
+    # Numeric 0/1 nuisance covariate stays on continuous bootstrap (avoids multi-covariate stratum fragmentation)
+    m_nb = pd.DataFrame({"c": np.array([0.0] * 6 + [1.0] * 6), "b": np.array([0.0, 1.0] * 6)}, index=idx)
+    r_nb = fl.fit_arrays(Z, dla, m_nb, design="~ c + b", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert r_nb.calibration_regime == "latent_wild_mammen_pln_bootstrap"
+
+    # Constant column must raise cleanly
+    m_const = pd.DataFrame({"c": np.ones(12)}, index=idx)
+    with pytest.raises(ValueError):
+        fl.fit_arrays(Z, dla, m_const, design="~ c", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
+
+
+def test_v0111_abundance_q2_subspace_tie_cell_order_invariance():
+    """q >= 2 omnibus abundance permutation calibration is cell-order invariant on singleton-arm 4-1-1 designs."""
+    for s in range(15):
+        rg = np.random.default_rng(81000 + s)
+        cents = rg.normal(0, 1, (4, 6))
+        cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+        Zl, dl, grps = [], [], []
+        for d, grp in enumerate(["A"] * 4 + ["B", "C"]):
+            sd = 0.9 if grp in ("B", "C") else 0.3
+            p = np.exp(rg.normal(0, sd, 4))
+            p /= p.sum()
+            ass = rg.choice(4, 160, p=p)
+            Zl.append((cents[ass] + rg.normal(0, 1, (160, 6))).astype(np.float32))
+            dl.append(np.full(160, f"D{d}"))
+            grps.append(grp)
+        Z = np.vstack(Zl)
+        dla = np.concatenate(dl)
+        meta = pd.DataFrame({"grp": pd.Categorical(grps, categories=["A", "B", "C"])}, index=[f"D{d}" for d in range(6)])
+        r0 = fl.fit_arrays(Z, dla, meta, design="~ grp", contrast="grp", align="none", test_intrinsic=False, seed=0, device="cpu")
+        perm = np.random.default_rng(91000 + s).permutation(len(Z))
+        r1 = fl.fit_arrays(Z[perm], dla[perm], meta, design="~ grp", contrast="grp", align="none", test_intrinsic=False, seed=0, device="cpu")
+        assert np.array_equal(r0.da_sig[perm], r1.da_sig), f"4-1-1 omnibus cell-order flip on seed {s}"
+
+
+def test_v0111_stray_patient_2v6_seed_880002_subspace_tie():
+    """Minimal reproducer: 2-vs-6 stray stratum seed 880002 stays calibrated and cell-order invariant."""
+    rg = np.random.default_rng(880002)
+    rows_z, rows_d, rows_x, meta_rows = [], [], [], []
+    d_specs = (
+        [(f"S0_c{i}", "ctrl", "S0", 1.0) for i in range(5)]
+        + [("S0_t0", "case", "S0", 1.0)]
+        + [(f"S1_c{i}", "ctrl", "S1", 0.25 if i == 0 else 0.0) for i in range(2)]
+        + [(f"S1_t{i}", "case", "S1", 0.0) for i in range(6)]
+    )
+    G = 40
+    mu_g = rg.lognormal(0.5, 0.5, size=G)
+    for dname, grp, strat, p_c0 in d_specs:
+        meta_rows.append((dname, grp, strat))
+        n_c0 = int(round(80 * p_c0))
+        n_c1 = 80 - n_c0
+        if n_c0 > 0:
+            rows_z.append((np.array([0.0, 0.0, 0.0, 0.0]) + rg.normal(0, 0.4, (n_c0, 4))).astype(np.float32))
+            sd_d = 0.6 if grp == "case" else 0.15
+            lam = mu_g * np.exp(rg.normal(0, sd_d, size=G))
+            rows_x.append(rg.poisson(lam[None, :], size=(n_c0, G)).astype(np.float32))
+            rows_d.append(np.full(n_c0, dname))
+        if n_c1 > 0:
+            rows_z.append((np.array([12.0, 0.0, 0.0, 0.0]) + rg.normal(0, 0.4, (n_c1, 4))).astype(np.float32))
+            rows_x.append(rg.poisson(mu_g[None, :], size=(n_c1, G)).astype(np.float32))
+            rows_d.append(np.full(n_c1, dname))
+    Z, X_ex, dl = np.vstack(rows_z), np.vstack(rows_x), np.concatenate(rows_d)
+    meta = pd.DataFrame(meta_rows, columns=["d", "grp", "strat"]).set_index("d")
+    meta["grp"] = pd.Categorical(meta["grp"], categories=["ctrl", "case"])
+    meta["strat"] = pd.Categorical(meta["strat"])
+    r0 = fl.fit_arrays(Z, dl, meta, design="~ grp + strat", contrast="grp[T.case]", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
+    perm = np.random.default_rng(77).permutation(len(Z))
+    r1 = fl.fit_arrays(Z[perm], dl[perm], meta, design="~ grp + strat", contrast="grp[T.case]", X_expr=X_ex[perm], align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert np.array_equal(r0.state_sig[perm], r1.state_sig)
+
+
+def test_v0111_scale_invariance_interaction_contrast_scaled_and_1v1():
+    """Verify 0/1e-9 state+gene parity, ~ treat * post interaction contrast for both 0/1 and text labels, scaled no-intercept contrast, and 1-vs-1 0/5 rescaling."""
+    # 1. State + gene parity at 0/1e-9 scale
+    rg = np.random.default_rng(7711)
+    G = 40
+    mu_g = rg.lognormal(1.2, 0.4, size=G)
+    Zl, Xl, dl = [], [], []
+    for d in range(12):
+        lam = mu_g.copy()
+        if d >= 6:
+            lam[:10] *= 3.0
+        Zl.append(rg.normal(0, 1.0, (45, 6)).astype(np.float32))
+        Xl.append(rg.poisson(lam[None, :], size=(45, G)).astype(np.float32))
+        dl.append(np.full(45, f"D{d:02d}"))
+    Z, X_ex, dla = np.vstack(Zl), np.vstack(Xl), np.concatenate(dl)
+    idx = [f"D{d:02d}" for d in range(12)]
+    b_cat = pd.Categorical(["B0", "B1"] * 6)
+    mab = pd.DataFrame({"c": pd.Categorical(["A"] * 6 + ["B"] * 6, categories=["A", "B"]), "b": b_cat}, index=idx)
+    m1e9 = pd.DataFrame({"c": np.array([0.0] * 6 + [1e-9] * 6), "b": b_cat}, index=idx)
+    rab = fl.fit_arrays(Z, dla, mab, design="~ c + b", contrast="c[T.B]", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
+    r1e9 = fl.fit_arrays(Z, dla, m1e9, design="~ c + b", contrast="c", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert rab.state_sig.mean() > 0.5 and int((rab.intrinsic.gene_fdr <= 0.05).sum()) >= 8
+    assert np.array_equal(rab.state_sig, r1e9.state_sig)
+    assert np.array_equal(rab.intrinsic.gene_fdr <= 0.05, r1e9.intrinsic.gene_fdr <= 0.05)
+    assert float(np.max(np.abs(rab.intrinsic.gene_lfc - 1e-9 * r1e9.intrinsic.gene_lfc))) < 1e-6
+
+    # 2. Interaction contrast (~ treat * post, contrast='treat:post') detects planted interaction for BOTH 0/1 and text labels!
+    rgi = np.random.default_rng(5511)
+    ci = rgi.normal(0, 1, (4, 6))
+    ci = ci / np.linalg.norm(ci, axis=1, keepdims=True) * 8.0
+    Zi_l, di_l, rows_i = [], [], []
+    for ti in (0, 1):
+        for pi in (0, 1):
+            for rep in range(5):
+                sid = f"T{ti}_P{pi}_R{rep}"
+                probs = np.array([0.55, 0.15, 0.15, 0.15]) if (ti == 1 and pi == 1) else np.array([0.15, 0.30, 0.30, 0.25])
+                Zi_l.append((ci[rgi.choice(4, 150, p=probs)] + rgi.normal(0, 1, (150, 6))).astype(np.float32))
+                di_l.append(np.full(150, sid))
+                rows_i.append((sid, ti, pi, "T1" if ti else "T0", "P1" if pi else "P0"))
+    Zi, dli = np.vstack(Zi_l), np.concatenate(di_l)
+    mi_num = pd.DataFrame({"treat": [r[1] for r in rows_i], "post": [r[2] for r in rows_i]}, index=[r[0] for r in rows_i])
+    mi_txt = pd.DataFrame({"treat": pd.Categorical([r[3] for r in rows_i], categories=["T0", "T1"]),
+                           "post": pd.Categorical([r[4] for r in rows_i], categories=["P0", "P1"])}, index=[r[0] for r in rows_i])
+    ri_num = fl.fit_arrays(Zi, dli, mi_num, design="~ treat * post", contrast="treat:post", align="none", test_intrinsic=False, seed=0, device="cpu")
+    ri_txt = fl.fit_arrays(Zi, dli, mi_txt, design="~ treat * post", contrast="treat:post", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert ri_num.da_sig.any(), "0/1 treat:post interaction contrast must detect planted interaction"
+    assert ri_txt.da_sig.any(), "text treat:post interaction contrast must detect planted interaction"
+    assert np.array_equal(ri_num.da_sig, ri_txt.da_sig)
+
+    # 3. Scaled no-intercept contrast 0.5*B - 0.5*A keeps exact stratified permutation (relative constant-column guard)
+    m_p = pd.DataFrame({"cond": pd.Categorical(["A", "B"] * 6, categories=["A", "B"]),
+                        "don": pd.Categorical([f"P{i//2}" for i in range(12)])}, index=idx)
+    r_sc = fl.fit_arrays(Z, dla, m_p, design="~ 0 + cond + don", contrast="0.5*cond[B] - 0.5*cond[A]", align="none", test_intrinsic=False, seed=0, device="cpu")
+    r_un = fl.fit_arrays(Z, dla, m_p, design="~ 0 + cond + don", contrast="cond[B] - cond[A]", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert r_sc.calibration_regime == "exact_stratified_permutation"
+    assert np.array_equal(r_sc.da_sig, r_un.da_sig)
+
+    # 4. Degenerate 1-vs-1 (b_nontrivial == 0) early return rescales leaf_se and c_hat cleanly on 0/5
+    Z2, dl2 = Z[:90], dla[:90]
+    m2_ab = pd.DataFrame({"c": pd.Categorical(["A", "B"], categories=["A", "B"])}, index=["D00", "D01"])
+    m2_05 = pd.DataFrame({"c": np.array([0.0, 5.0])}, index=["D00", "D01"])
+    r2_ab = fl.fit_arrays(Z2, dl2, m2_ab, design="~ c", contrast="c[T.B]", align="none", test_intrinsic=False, seed=0, device="cpu")
+    r2_05 = fl.fit_arrays(Z2, dl2, m2_05, design="~ c", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert abs(float(r2_ab.c_hat_log2) - 5.0 * float(r2_05.c_hat_log2)) < 1e-10
+    assert float(np.max(np.abs(r2_ab.da_lfc - 5.0 * r2_05.da_lfc))) < 1e-10
