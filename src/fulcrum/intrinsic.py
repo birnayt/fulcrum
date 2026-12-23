@@ -392,6 +392,7 @@ def _scan_expression_exposure(
         return None, L_cell, False
 
     min_val = np.inf
+    q_pos_min = np.inf
     any_nonzero = False
     if sp.issparse(X_expr):
         if X_expr.nnz > 0:
@@ -399,6 +400,9 @@ def _scan_expression_exposure(
             if not np.all(np.isfinite(dat_raw)):
                 raise ValueError("X_expr contains NaN or infinite values.")
             min_val = float(np.min(dat_raw))
+            _pos_d = dat_raw[dat_raw > 0]
+            if _pos_d.size > 0:
+                q_pos_min = float(np.min(_pos_d))
             any_nonzero = True
         if sp.isspmatrix_csc(X_expr):
             nnz_tot = int(X_expr.nnz)
@@ -431,6 +435,9 @@ def _scan_expression_exposure(
             if not np.all(np.isfinite(X_expr)):
                 raise ValueError("X_expr contains NaN or infinite values.")
             min_val = float(np.min(X_expr))
+            _pos_d = X_expr[X_expr > 0]
+            if _pos_d.size > 0:
+                q_pos_min = float(np.min(_pos_d))
             any_nonzero = bool(np.any(X_expr != 0.0))
         L_cell = np.sum(X_expr, axis=1, dtype=np.float64)
     else:
@@ -445,6 +452,9 @@ def _scan_expression_exposure(
                     if not np.all(np.isfinite(dat)):
                         raise ValueError("X_expr contains NaN or infinite values.")
                     min_val = min(min_val, float(np.min(dat)))
+                    _pos_d = dat[dat > 0]
+                    if _pos_d.size > 0:
+                        q_pos_min = min(q_pos_min, float(np.min(_pos_d)))
                     any_nonzero = True
                 L_cell[c0:c1] = np.asarray(blk.sum(axis=1, dtype=np.float64), dtype=np.float64).ravel()
             else:
@@ -453,6 +463,9 @@ def _scan_expression_exposure(
                     if not np.all(np.isfinite(arr)):
                         raise ValueError("X_expr contains NaN or infinite values.")
                     min_val = min(min_val, float(np.min(arr)))
+                    _pos_d = arr[arr > 0]
+                    if _pos_d.size > 0:
+                        q_pos_min = min(q_pos_min, float(np.min(_pos_d)))
                     if np.any(arr != 0.0):
                         any_nonzero = True
                 L_cell[c0:c1] = np.sum(arr, axis=1)
@@ -509,7 +522,7 @@ def _scan_expression_exposure(
             alpha_m[i] = _binned_gaussian_mode(log_Y[i] - ref_g, bw_m)
         alpha_m -= float(np.median(alpha_m))
         w_m = float(n_pos) * float(np.sum(n_sub_i))
-        mats.append((pres_d, log_Y.astype(np.float32), inv_s_g.astype(np.float32), s_m, alpha_m, w_m))
+        mats.append((pres_d, log_Y.astype(np.float32), inv_s_g.astype(np.float32), s_m, alpha_m, w_m, n_sub_i.astype(np.float64)))
 
     if sp.isspmatrix_csc(X_expr):
         batch_meta: list[tuple[int, int, np.ndarray, np.ndarray]] = []
@@ -606,12 +619,12 @@ def _scan_expression_exposure(
     # Step 1: O(M * D) Robust Median Alignment of per-leaf mode vectors -> global alpha^(0)
     alpha = np.zeros(D, dtype=np.float64)
     act_d = np.zeros(D, dtype=bool)
-    for pres_d, _, _, _, _, _ in mats:
+    for pres_d, _, _, _, _, _, _ in mats:
         act_d[pres_d] = True
     for _ in range(10):
         don_vals: list[list[float]] = [[] for _ in range(D)]
         don_wts: list[list[float]] = [[] for _ in range(D)]
-        for pres_d, _, _, _, alpha_m, w_m in mats:
+        for pres_d, _, _, _, alpha_m, w_m, _ in mats:
             off_m = float(np.median(alpha[pres_d] - alpha_m))
             adj_m = alpha_m + off_m
             for li, d_id in enumerate(pres_d):
@@ -641,7 +654,7 @@ def _scan_expression_exposure(
     for it in range(30):
         Lap_it = np.zeros((D, D), dtype=np.float64)
         rhs_it = np.zeros(D, dtype=np.float64)
-        for mi, (pres_d, log_Y32, inv_s32, s_m, _, _) in enumerate(mats):
+        for mi, (pres_d, log_Y32, inv_s32, s_m, _, _, n_sub_m) in enumerate(mats):
             log_Y = log_Y32.astype(np.float64, copy=False)
             inv_s_g = inv_s32.astype(np.float64, copy=False)
             n_p, n_g = log_Y.shape
@@ -656,53 +669,83 @@ def _scan_expression_exposure(
                 gamma_g = np.ones(n_g, dtype=np.float64)
                 v0_g = np.full(n_g, max(0.5 * s_m * s_m, 1e-8), dtype=np.float64)
             else:
-                if warm_v0[mi] is None:
+                if it <= 1:
+                    # Re-anchor v0_g from the fresh mode on it=0 and once after alpha updates on it=1
+                    # (prevents iterative right-tail truncation collapse of v0_g across 30 outer iterations)
                     z_log = np.log(v_g[pos_v] / inv_s_g[pos_v])
                     bw_z = math.sqrt(2.0 / max(df_g, 1.0))
                     phi_m = math.exp(_binned_gaussian_mode(z_log, bw_z))
                     v0_g = np.maximum(phi_m * inv_s_g, 1e-10)
                     pi = np.full(n_slabs, 0.5 / (n_slabs - 1), dtype=np.float64)
                     pi[0] = 0.5
-                    n_outer_em, n_inner_em = 3, 12
+                    for _em_out in range(3):
+                        ratio = v_g / v0_g
+                        k_max = max(4.0, float(np.max(ratio)))
+                        kappas = np.geomspace(1.0, k_max, n_slabs)
+                        log_kap = np.log(kappas)
+                        ll = -0.5 * df_g * (log_kap[None, :] + ratio[:, None] / kappas[None, :])
+                        ll -= np.max(ll, axis=1, keepdims=True)
+                        L_mat = np.exp(ll)
+                        for _ in range(12):
+                            post = L_mat * pi[None, :]
+                            post /= np.maximum(np.sum(post, axis=1, keepdims=True), 1e-300)
+                            pi = np.maximum(np.mean(post, axis=0), 1e-6)
+                            pi /= np.sum(pi)
+                        post = L_mat * pi[None, :]
+                        post /= np.maximum(np.sum(post, axis=1, keepdims=True), 1e-300)
+                        gamma_g = post[:, 0]
+                        if float(np.sum(gamma_g)) < 2.0:
+                            break
+                        w_gls = gamma_g / np.maximum(v0_g * v0_g, 1e-16)
+                        phi_new, bio_new = _fit_nnls_2param(inv_s_g, v_g, w_gls)
+                        v0_new = np.maximum(phi_new * inv_s_g + bio_new, 1e-10)
+                        if float(np.max(np.abs(v0_new - v0_g) / v0_g)) < 1e-3:
+                            v0_g = v0_new
+                            break
+                        v0_g = v0_new
+                    warm_v0[mi] = v0_g
+                    warm_pi[mi] = pi
                 else:
                     v0_g = warm_v0[mi]
                     pi = warm_pi[mi]
-                    n_outer_em, n_inner_em = 1, 6
-
-                for _em_out in range(n_outer_em):
                     ratio = v_g / v0_g
                     k_max = max(4.0, float(np.max(ratio)))
                     kappas = np.geomspace(1.0, k_max, n_slabs)
                     log_kap = np.log(kappas)
                     ll = -0.5 * df_g * (log_kap[None, :] + ratio[:, None] / kappas[None, :])
                     ll -= np.max(ll, axis=1, keepdims=True)
-                    L_mat = np.exp(ll)
-                    for _ in range(n_inner_em):
-                        post = L_mat * pi[None, :]
-                        post /= np.maximum(np.sum(post, axis=1, keepdims=True), 1e-300)
-                        pi = np.maximum(np.mean(post, axis=0), 1e-6)
-                        pi /= np.sum(pi)
-                    post = L_mat * pi[None, :]
+                    post = np.exp(ll) * pi[None, :]
                     post /= np.maximum(np.sum(post, axis=1, keepdims=True), 1e-300)
                     gamma_g = post[:, 0]
-                    if float(np.sum(gamma_g)) < 2.0:
-                        break
-                    w_gls = gamma_g / np.maximum(v0_g * v0_g, 1e-16)
-                    phi_new, bio_new = _fit_nnls_2param(inv_s_g, v_g, w_gls)
-                    v0_new = np.maximum(phi_new * inv_s_g + bio_new, 1e-10)
-                    if float(np.max(np.abs(v0_new - v0_g) / v0_g)) < 1e-3:
-                        v0_g = v0_new
-                        break
-                    v0_g = v0_new
-                warm_v0[mi] = v0_g
-                warm_pi[mi] = pi
-
             v0_med = float(np.median(v0_g))
             w_g = gamma_g / np.maximum(v0_g, 0.25 * v0_med)
             W_m = float(np.sum(w_g))
             if W_m <= 1e-12:
                 continue
-            Lw = log_Y @ w_g
+            # Unified scale-invariant Negative-Binomial zero-truncation debiasing (quantum-normalized by q_pos_min -> exact X -> c*X invariance):
+            # E[S * P(S > 0) | S > 0] = E[S] = lam; reduces smoothly to Poisson (1 - exp(-lam)) as v_bio -> 0 and to pure arithmetic ratio as lam -> inf.
+            q_unit = q_pos_min if (math.isfinite(q_pos_min) and q_pos_min > 0.0) else 1.0
+            Y_lin = np.exp(log_Y)
+            s_cur = np.exp(np.clip(alpha[pres_d], -20.0, 20.0))
+            mu_a = np.maximum(np.mean(Y_lin / s_cur[:, None], axis=0), 1e-30)
+            for _ in range(2):
+                lam_hat = np.maximum((s_cur[:, None] * n_sub_m[:, None] * mu_a[None, :]) / q_unit, 1e-12)
+                p_pois = -np.expm1(-np.minimum(lam_hat, 50.0))
+                Z_pois = (Y_lin * p_pois) / (s_cur[:, None] * mu_a[None, :])
+                v_z = np.var(Z_pois, axis=0, ddof=1) if n_p >= 2 else np.zeros(Z_pois.shape[1], dtype=np.float64)
+                v_bio = np.maximum(v_z - np.mean(np.maximum(p_pois / lam_hat + p_pois - 1.0, 0.0), axis=0), 0.0)
+                log_p0 = np.where(v_bio[None, :] > 1e-6, -np.log1p(v_bio[None, :] * lam_hat) / np.maximum(v_bio[None, :], 1e-6), -lam_hat)
+                p_pos = -np.expm1(np.maximum(log_p0, -50.0))
+                mu_a = np.maximum(np.mean((Y_lin * p_pos) / s_cur[:, None], axis=0), 1e-30)
+            lam_hat = np.maximum((s_cur[:, None] * n_sub_m[:, None] * mu_a[None, :]) / q_unit, 1e-12)
+            p_pois = -np.expm1(-np.minimum(lam_hat, 50.0))
+            Z_pois = (Y_lin * p_pois) / (s_cur[:, None] * mu_a[None, :])
+            v_z = np.var(Z_pois, axis=0, ddof=1) if n_p >= 2 else np.zeros(Z_pois.shape[1], dtype=np.float64)
+            v_bio = np.maximum(v_z - np.mean(np.maximum(p_pois / lam_hat + p_pois - 1.0, 0.0), axis=0), 0.0)
+            log_p0 = np.where(v_bio[None, :] > 1e-6, -np.log1p(v_bio[None, :] * lam_hat) / np.maximum(v_bio[None, :], 1e-6), -lam_hat)
+            p_pos = -np.expm1(np.maximum(log_p0, -50.0))
+            a_arith = np.log(np.maximum((((Y_lin * p_pos) / mu_a[None, :]) @ w_g) / W_m, 1e-30))
+            Lw = W_m * a_arith
             Lw_c = Lw - float(np.mean(Lw))
             Lap_it[np.ix_(pres_d, pres_d)] -= (W_m / float(n_p))
             Lap_it[pres_d, pres_d] += W_m
@@ -1045,11 +1088,19 @@ def _eval_leaf_null_batch(
                 Z_r = rot_samp_raw_blk[:, pres_donors, 0]
                 Z_b = Z_r - ((Z_r @ B_sw.T) / b_n2[None, :]) @ B_sw
             else:
+                # Exact post-projection orthonormal mixed-contrast block-rotation null (exact f_bet / f_wit energy split after Q0)
                 assert rot_blk_units_blk is not None and rot_samp_raw_blk is not None
                 Z_bet = rot_blk_units_blk[:, blk_pres, 0] * sw[None, :]
                 Z_r = rot_samp_raw_blk[:, pres_donors, 0]
                 Z_wit = Z_r - ((Z_r @ B_sw.T) / b_n2[None, :]) @ B_sw
-                Z_b = scale_bet * Z_bet + scale_wit * Z_wit
+                Z_bo = Z_bet - (Z_bet @ Q0) @ Q0.T
+                Z_wo = Z_wit - (Z_wit @ Q0) @ Q0.T
+                nb_o = np.linalg.norm(Z_bo, axis=1, keepdims=True)
+                U_bo = np.where(nb_o > 1e-8, Z_bo / np.maximum(nb_o, 1e-30), 0.0)
+                Z_wo = Z_wo - np.sum(Z_wo * U_bo, axis=1, keepdims=True) * U_bo
+                nw_o = np.linalg.norm(Z_wo, axis=1, keepdims=True)
+                U_wo = np.where(nw_o > 1e-8, Z_wo / np.maximum(nw_o, 1e-30), 0.0)
+                Z_b = math.sqrt(f_bet) * U_bo + math.sqrt(f_wit) * U_wo
         elif rot_mat_blk is not None:
             Z_b = rot_mat_blk[:, pres_donors, 0]
         else:
@@ -1161,10 +1212,32 @@ def _eval_leaf_null_batch(
                 Z_b = rot_blk_units_blk[bi, blk_pres, :] * sw[:, None]
             else:
                 assert rot_blk_units_blk is not None and rot_samp_raw_blk is not None
+                n_p_loc = len(pres_donors)
+                c_bet_q = ctx["c_bet"]
+                s_wit_q = ctx["s_wit"]
                 Z_bet = rot_blk_units_blk[bi, blk_pres, :] * sw[:, None]
                 Z_r = rot_samp_raw_blk[bi, pres_donors, :]
                 Z_wit = Z_r - B_sw.T @ ((B_sw @ Z_r) / b_n2[:, None])
-                Z_b = scale_bet * Z_bet + scale_wit * Z_wit
+                Z_bo = Z_bet - Q0 @ (Q0.T @ Z_bet)
+                Z_wo = Z_wit - Q0 @ (Q0.T @ Z_wit)
+                idx_bet = np.flatnonzero(c_bet_q > 1e-8)
+                idx_wit = np.flatnonzero(s_wit_q > 1e-8)
+                Q_bo = np.zeros((n_p_loc, q), dtype=np.float64)
+                Q_wo = np.zeros((n_p_loc, q), dtype=np.float64)
+                if len(idx_bet) > 0:
+                    U_bo, s_bo, _ = np.linalg.svd(Z_bo, full_matrices=False)
+                    r_bo = int(np.sum(s_bo > 1e-8))
+                    k_b = min(len(idx_bet), r_bo)
+                    if k_b > 0:
+                        Q_bo[:, idx_bet[:k_b]] = U_bo[:, :k_b]
+                        Z_wo = Z_wo - U_bo[:, :k_b] @ (U_bo[:, :k_b].T @ Z_wo)
+                if len(idx_wit) > 0:
+                    U_wo, s_wo, _ = np.linalg.svd(Z_wo, full_matrices=False)
+                    r_wo = int(np.sum(s_wo > 1e-8))
+                    k_w = min(len(idx_wit), r_wo)
+                    if k_w > 0:
+                        Q_wo[:, idx_wit[:k_w]] = U_wo[:, :k_w]
+                Z_b = Q_bo * c_bet_q[None, :] + Q_wo * s_wit_q[None, :]
         elif rot_mat_blk is not None:
             Z_b = rot_mat_blk[bi, pres_donors, :]
         else:
@@ -1343,10 +1416,11 @@ def test_intrinsic_state_shift(
     leaf_ends = np.searchsorted(leaf_sorted, np.arange(M), side="right")
 
     donor_sf, L_cell, exposure_norm_applied = _scan_expression_exposure(
-        X_expr, qm.donor_codes, qm.cell_leaf_hard, D, M, exposure_norm=exposure_norm
+        X_expr, qm.donor_codes, qm.cell_leaf_hard, D, M, exposure_norm=exposure_norm,
     )
 
-    can_cache = (n_draws is None) or (use_perm and b_nontrivial > 0 and int(n_draws) > b_nontrivial)
+    _b_enum_intr = perm_stream.b_enum_total if (use_perm and perm_stream is not None) else 0
+    can_cache = (n_draws is None) or (use_perm and _b_enum_intr > 0 and int(n_draws) > _b_enum_intr)
     cache_bytes = 0
     cache_cap_bytes = 128_000_000
     cache_complete = True
@@ -1478,6 +1552,8 @@ def test_intrinsic_state_shift(
         blk_pres = blk_inv_all[pres_donors] if has_blocks else None
         B_sw = b_n2 = None
         f_bet = f_wit = scale_bet = scale_wit = 0.0
+        c_bet = np.zeros(q, dtype=np.float64)
+        s_wit = np.ones(q, dtype=np.float64)
         if (not leaf_use_perm) and has_blocks and G_loc is not None and b_loc is not None:
             if not target_const_in_blk_m:
                 tc_pres = t_codes_all[pres_donors]
@@ -1486,7 +1562,12 @@ def test_intrinsic_state_shift(
                 B_sw = G_loc * sw[None, :]
                 b_n2 = np.maximum(np.sum(B_sw * B_sw, axis=1), 1e-30)
                 proj_B_xp = (B_sw @ U_xp) / np.sqrt(b_n2)[:, None]
-                f_bet = float(np.clip(np.sum(proj_B_xp * proj_B_xp) / float(q), 0.0, 1.0))
+                # Exact principal-angle cosines between col(U_xp) and the between-block subspace (q values in [0, 1])
+                c_bet = np.clip(np.linalg.svd(proj_B_xp, compute_uv=False), 0.0, 1.0)
+                if len(c_bet) < q:
+                    c_bet = np.pad(c_bet, (0, q - len(c_bet)))
+                s_wit = np.sqrt(np.maximum(1.0 - c_bet * c_bet, 0.0))
+                f_bet = float(np.clip(np.mean(c_bet * c_bet), 0.0, 1.0))
                 f_wit = max(1.0 - f_bet, 0.0)
                 scale_bet = math.sqrt(f_bet / max(float(np.sum(sw * sw)), 1e-12))
                 scale_wit = math.sqrt(f_wit / max(float(n_pres - G_loc.shape[0]), 1.0))
@@ -1559,6 +1640,8 @@ def test_intrinsic_state_shift(
             "b_n2": b_n2,
             "f_bet": f_bet,
             "f_wit": f_wit,
+            "c_bet": c_bet,
+            "s_wit": s_wit,
             "scale_bet": scale_bet,
             "scale_wit": scale_wit,
         }
@@ -1611,7 +1694,7 @@ def test_intrinsic_state_shift(
         tracker = SequentialCalibrationTracker(
             leaf_obs_T[act_arr],
             p_min_attainable=(0.0 if has_hybrid_rot else p_min_attainable),
-            b_nontrivial=(b_nontrivial if (use_perm and not has_hybrid_rot) else 0),
+            b_nontrivial=(_b_enum_intr if (use_perm and not has_hybrid_rot) else 0),
             n_groups=16,
         )
         null_mat_1 = np.column_stack(null_T_cols_1)  # (B1, M_act)

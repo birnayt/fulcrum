@@ -25,19 +25,44 @@ def compute_heat_trace_weights(
     if M <= 1:
         return np.ones(M, dtype=np.float64), np.zeros(M, dtype=np.float64), np.ones((M, M), dtype=np.float64), 1.0
 
-    dm = np.maximum(np.sum(gram_leaves, axis=1), 1e-30)
-    inv_sqrt = 1.0 / np.sqrt(dm)
-    S = (inv_sqrt[:, None] * gram_leaves) * inv_sqrt[None, :]
-    S = 0.5 * (S + S.T)
-    eigvals_S, eigvecs = np.linalg.eigh(S)
-    eigvals_L = np.clip(1.0 - eigvals_S, 0.0, 2.0)
-
-    tr_L = float(np.sum(eigvals_L))
-    tr_L2 = float(np.sum(eigvals_L * eigvals_L))
-    tau_comp = (tr_L / tr_L2) * math.log(float(M)) if tr_L2 > 1e-12 else 1.0
-
-    exp_ev = np.exp(-tau_comp * eigvals_L)
-    diag_ht = (eigvecs * eigvecs) @ exp_ev
+    row_sums = np.sum(gram_leaves, axis=1)
+    act_mask = np.max(np.abs(gram_leaves), axis=1) > 1e-30
+    n_act = int(np.sum(act_mask))
+    if n_act == M:
+        dm = np.maximum(row_sums, 1e-30)
+        inv_sqrt = 1.0 / np.sqrt(dm)
+        S = (inv_sqrt[:, None] * gram_leaves) * inv_sqrt[None, :]
+        S = 0.5 * (S + S.T)
+        eigvals_S, eigvecs = np.linalg.eigh(S)
+        eigvals_L = np.clip(1.0 - eigvals_S, 0.0, 2.0)
+        tr_L = float(np.sum(eigvals_L))
+        tr_L2 = float(np.sum(eigvals_L * eigvals_L))
+        tau_comp = (tr_L / tr_L2) * math.log(float(M)) if tr_L2 > 1e-12 else 1.0
+        exp_ev = np.exp(-tau_comp * eigvals_L)
+        diag_ht = (eigvecs * eigvecs) @ exp_ev
+    elif n_act >= 2:
+        # Exclude zero-support leaves so they do not inject spurious eigval=1.0 into tr_L / tau_comp.
+        act_idx = np.flatnonzero(act_mask)
+        G_act = gram_leaves[np.ix_(act_idx, act_idx)]
+        inv_sqrt_a = 1.0 / np.sqrt(np.maximum(row_sums[act_idx], 1e-30))
+        S_act = (inv_sqrt_a[:, None] * G_act) * inv_sqrt_a[None, :]
+        S_act = 0.5 * (S_act + S_act.T)
+        ev_s_a, evec_a = np.linalg.eigh(S_act)
+        ev_l_a = np.clip(1.0 - ev_s_a, 0.0, 2.0)
+        tr_L = float(np.sum(ev_l_a))
+        tr_L2 = float(np.sum(ev_l_a * ev_l_a))
+        tau_comp = (tr_L / tr_L2) * math.log(float(n_act)) if tr_L2 > 1e-12 else 1.0
+        eigvals_L = np.zeros(M, dtype=np.float64)
+        eigvals_L[:n_act] = ev_l_a
+        eigvecs = np.zeros((M, M), dtype=np.float64)
+        eigvecs[np.ix_(act_idx, np.arange(n_act))] = evec_a
+        diag_ht = np.zeros(M, dtype=np.float64)
+        diag_ht[act_idx] = (evec_a * evec_a) @ np.exp(-tau_comp * ev_l_a)
+    else:
+        eigvals_L = np.zeros(M, dtype=np.float64)
+        eigvecs = np.eye(M, dtype=np.float64)
+        tau_comp = 1.0
+        diag_ht = act_mask.astype(np.float64)
     # Smooth continuous Poisson support weight (1 - exp(-N_eff * w_m)): smoothly vanishes for dust leaves
     pois_w = 1.0 - np.exp(-np.maximum(n_eff_donor * leaf_masses, 0.0))
 

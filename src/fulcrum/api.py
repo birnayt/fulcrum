@@ -391,7 +391,8 @@ def fit_arrays(
     birth_idx = np.zeros(len(donor_labels), dtype=np.float64)
     normal_disp = np.zeros(len(donor_labels), dtype=np.float64)
     did_align = False
-    if align == "auto":
+    _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm.donor_names)
+    if align == "auto" and len(qm.leaf_masses) >= 2 and _n_align_blocks >= 2:
         Z_aligned, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(
             Z, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
         )

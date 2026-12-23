@@ -753,13 +753,13 @@ def build_quantized_manifold(
             if vec[int(np.argmax(np.abs(vec)))] < 0:
                 vec = -vec
             axes.append(vec)
-        axes_mat = np.column_stack(axes).astype(np.float32)
+        axes_mat = np.column_stack(axes).astype(np.float64)
 
         if Z_gpu is not None and len(node.indices) >= 16384:
             import torch
             with torch.no_grad():
                 idx_t = torch.as_tensor(node.indices, dtype=torch.long, device=torch_dev)
-                cent_t = torch.as_tensor(node.centroid, dtype=torch.float32, device=torch_dev)
+                cent_t = torch.as_tensor(node.centroid, dtype=torch.float64, device=torch_dev)
                 res_g = _1d_exact_gmm_bic_cuda(
                     Z_gpu, w_gpu, idx_t, cent_t, axes_mat, node.mass, node.n_eff_node, min_child_mass, torch_dev
                 )

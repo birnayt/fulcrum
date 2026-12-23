@@ -3819,3 +3819,326 @@ def test_v0111_scale_invariance_interaction_contrast_scaled_and_1v1():
     r2_05 = fl.fit_arrays(Z2, dl2, m2_05, design="~ c", contrast="c", align="none", test_intrinsic=False, seed=0, device="cpu")
     assert abs(float(r2_ab.c_hat_log2) - 5.0 * float(r2_05.c_hat_log2)) < 1e-10
     assert float(np.max(np.abs(r2_ab.da_lfc - 5.0 * r2_05.da_lfc))) < 1e-10
+
+
+def test_v0120_omnibus_orbit_multiplicity_pmin():
+    """q >= 2 omnibus designs with equal-sized arms report exact label-symmetry orbit multiplicity (4-1-1 & 2-2-2 -> p_min=1/15=0.0667 > 0.05)."""
+    from fulcrum.calibration import exact_permutation_space_info
+    from fulcrum.glmm import build_design_matrix
+
+    for arms, exp_exact, exp_orbit in [([4, 1, 1], 30, 15), ([2, 2, 2], 90, 15), ([5, 2, 1], 168, 168)]:
+        lbls = ["A"] * arms[0] + ["B"] * arms[1] + ["C"] * arms[2]
+        meta = pd.DataFrame({"g": pd.Categorical(lbls, categories=["A", "B", "C"])}, index=[f"D{i}" for i in range(len(lbls))])
+        X, _, tcols, bs, tcat, _ = build_design_matrix(meta, "~ g", "g")
+        info = exact_permutation_space_info(X[:, tcols], bs, tcat)
+        assert info["b_exact"] == exp_exact
+        assert info["b_orbit"] == exp_orbit
+        assert abs(info["p_min_attainable"] - 1.0 / exp_orbit) < 1e-12
+
+
+def test_v0120_gauge_zero_support_zombie_leaf_pruned():
+    """Zero-support leaves in gram_leaves do not perturb tau_comp or active leaf heat-trace weights."""
+    from fulcrum.gauge import compute_heat_trace_weights
+
+    G3 = np.array([[10.0, 2.0, 0.5], [2.0, 12.0, 1.5], [0.5, 1.5, 8.0]], dtype=np.float64)
+    m3 = np.array([0.35, 0.40, 0.25], dtype=np.float64)
+    v3, _, _, tau3 = compute_heat_trace_weights(G3, m3, 100.0)
+
+    G4 = np.zeros((4, 4), dtype=np.float64)
+    G4[:3, :3] = G3
+    m4 = np.array([0.35, 0.40, 0.25, 0.0], dtype=np.float64)
+    v4, _, _, tau4 = compute_heat_trace_weights(G4, m4, 100.0)
+
+    assert abs(tau4 - tau3) < 1e-12
+    assert float(v4[3]) == 0.0
+    assert float(np.max(np.abs(v4[:3] - v3))) < 1e-12
+
+
+def test_v0120_nb_zero_truncation_exposure_debiasing():
+    """Count-matrix NB zero-truncation exposure debiasing keeps asymmetric-variance raw nulls calibrated without hurting non-count log-ratio mode."""
+    rg = np.random.default_rng(12042)
+    G, n_per = 300, 35
+    mu_g = rg.lognormal(0.5, 0.7, size=G)
+    Zl, Xl, dl, grps = [], [], [], []
+    for d in range(16):
+        is_c = d >= 8
+        sd_d = 0.5 if is_c else 0.2
+        depth = rg.uniform(0.5, 2.5)
+        lam = mu_g * np.exp(rg.normal(-0.5 * sd_d * sd_d, sd_d, size=G)) * depth
+        Zl.append(rg.normal(0, 1.0, (n_per, 6)).astype(np.float32))
+        Xl.append(rg.poisson(lam[None, :], size=(n_per, G)).astype(np.float32))
+        dl.append(np.full(n_per, f"D{d:02d}"))
+        grps.append("case" if is_c else "ctrl")
+    Z, X_ex, dla = np.vstack(Zl), np.vstack(Xl), np.concatenate(dl)
+    meta = pd.DataFrame({"grp": pd.Categorical(grps, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(16)])
+    r = fl.fit_arrays(Z, dla, meta, design="~ grp", contrast="grp[T.case]", X_expr=X_ex, align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert r.intrinsic is not None and r.intrinsic.exposure_norm_applied
+    assert np.all(np.isfinite(r.intrinsic.leaf_f_stat))
+    assert not r.state_sig.any()
+
+
+def test_v0120_post_projection_mixed_contrast_block_rotation():
+    """Mixed between/within-block contrast under block_key stays calibrated across 20 null seeds with exact post-projection block rotation."""
+    fp = 0
+    for s in range(20):
+        rg = np.random.default_rng(12000 + s)
+        G = 40
+        mu_g = rg.lognormal(0.5, 0.5, size=G)
+        Zl, Xl, dl, rows = [], [], [], []
+        for b in range(12):
+            b_eff = np.exp(rg.normal(0.0, 0.4, size=G))
+            for j in range(2):
+                sid = f"B{b:02d}_{j}"
+                x_val = float(b) / 11.0 + 0.5 * float(j)
+                lam = mu_g * b_eff * np.exp(rg.normal(0.0, 0.12, size=G))
+                Zl.append(rg.normal(0, 1.0, (40, 4)).astype(np.float32))
+                Xl.append(rg.poisson(lam[None, :], size=(40, G)).astype(np.float32))
+                dl.append(np.full(40, sid))
+                rows.append((sid, f"B{b:02d}", x_val))
+        meta = pd.DataFrame(rows, columns=["s", "blk", "x"]).set_index("s")
+        r = fl.fit_arrays(np.vstack(Zl), np.concatenate(dl), meta, design="~ x", sample_blocks=meta["blk"], contrast="x", X_expr=np.vstack(Xl), align="none", test_intrinsic=True, seed=0, device="cpu")
+        assert r.intrinsic is not None and np.all(np.isfinite(r.intrinsic.leaf_f_stat))
+        fp += int(r.state_sig.any())
+    assert fp <= 3, f"Expected <= 3/20 false positives under mixed block-rotation null, got {fp}"
+
+
+def test_v0120_nb_exposure_pure_poisson_unequal_depth():
+    """Zero-truncated Poisson moment estimator recovers accurate donor exposure under 10x unequal depth without hallucinating overdispersion."""
+    from fulcrum.intrinsic import _scan_expression_exposure
+
+    rg = np.random.default_rng(12099)
+    D, G = 12, 400
+    true_sf = np.array([0.25] * 6 + [2.5] * 6, dtype=np.float64)
+    true_sf /= float(np.exp(np.mean(np.log(true_sf))))
+    n_per = np.array([15] * 6 + [40] * 6, dtype=int)
+    mu_g = rg.lognormal(-0.8, 0.7, size=G)
+    Xl, dl = [], []
+    for d in range(D):
+        Xl.append(rg.poisson((true_sf[d] * mu_g)[None, :], size=(n_per[d], G)).astype(np.float32))
+        dl.append(np.full(n_per[d], d, dtype=np.int64))
+    X = sp.csr_matrix(np.vstack(Xl))
+    dc = np.concatenate(dl)
+    leaf = np.zeros(len(dc), dtype=np.int64)
+    sf_hat, _, ok = _scan_expression_exposure(X, dc, leaf, D, 1, exposure_norm="auto")
+    assert ok and sf_hat is not None
+    ratio = sf_hat / true_sf
+    ratio /= float(np.exp(np.mean(np.log(ratio))))
+    # Shallow vs deep arm exposure bias must stay within 2%!
+    arm_bias = abs(float(np.mean(np.log(ratio[:6])) - np.mean(np.log(ratio[6:]))))
+    assert arm_bias < 0.02, f"Shallow vs deep arm exposure bias too large: {arm_bias:.4f}"
+
+
+def test_v0120_pandas_nullable_extension_dtypes():
+    """Pandas nullable extension dtypes (Int64, Float64, boolean, string) in donor_metadata work cleanly without Patsy TypeError."""
+    rg = np.random.default_rng(12088)
+    D, n_per = 10, 40
+    Z = np.vstack([rg.normal(0.0, 1.0, (n_per, 4)) for _ in range(D)]).astype(np.float32)
+    dl = np.concatenate([np.full(n_per, f"D{d:02d}") for d in range(D)])
+    meta = pd.DataFrame({
+        "cond": pd.array(["ctrl"] * 5 + ["case"] * 5, dtype="string"),
+        "age": pd.array(np.linspace(30, 70, D), dtype="Float64"),
+        "batch": pd.array([0, 1] * 5, dtype="Int64"),
+        "flag": pd.array([False, True] * 5, dtype="boolean"),
+    }, index=[f"D{d:02d}" for d in range(D)])
+    r = fl.fit_arrays(Z, dl, meta, design="~ cond + age + batch + flag", contrast="cond", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert r.da_fdr.shape == (D * n_per,) and np.all(np.isfinite(r.da_fdr))
+
+
+def test_v0120_pairwise_frechet_wfr_two_arm_rigid_shift():
+    """Two-pass pairwise Frechet WFR eliminates the LOO self-matching trap on a rigid two-arm embedding shift while keeping 0 false calls."""
+    rg = np.random.default_rng(12055)
+    D, n_per, K = 12, 240, 8
+    centers = np.zeros((4, K), dtype=np.float64)
+    centers[0, 0] = 0.0; centers[1, 0] = 8.0; centers[2, 1] = 8.0; centers[3, 0] = 8.0; centers[3, 1] = 8.0
+    shift = np.zeros(K, dtype=np.float64); shift[2] = 6.0  # Rigid orthogonal shift affecting ALL 6 case donors (breaks single-ref LOO!)
+    Zl, dl = [], []
+    for d in range(D):
+        c_idx = rg.integers(0, 4, size=n_per)
+        Zd = centers[c_idx] + rg.normal(0.0, 0.9, size=(n_per, K))
+        if d >= D // 2:
+            Zd = Zd + shift[None, :] * 1.0  # pure rigid shift + 1.25x radial spread inflation (like 3x depth thinning)
+            Zd = centers[c_idx] + shift[None, :] + 1.25 * (Zd - centers[c_idx] - shift[None, :])
+        Zl.append(Zd.astype(np.float32))
+        dl.append(np.full(n_per, f"D{d:02d}"))
+    meta = pd.DataFrame({"grp": pd.Categorical(["ctrl"] * (D // 2) + ["case"] * (D // 2), categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(D)])
+    r = fl.fit_arrays(np.vstack(Zl), np.concatenate(dl), meta, design="~ grp", contrast="grp[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
+    assert float(r.da_sig.mean()) < 0.05, f"Rigid two-arm shift leaked into DA: {r.da_sig.mean():.4f}"
+
+
+def test_v0120_r2_q2_mixed_block_rank_deficient_no_crash():
+    """3+ level contrast with block_key handles rank-deficient within/between leaves without NameError."""
+    rg = np.random.default_rng(12021)
+    G = 30
+    mu = rg.lognormal(0.5, 0.5, size=G)
+    Zl, Xl, dl, rows = [], [], [], []
+    lvls = ["mild", "mod", "sev"]
+    for p in range(24):
+        sevs = [lvls[p % 3], lvls[(p + 1) % 3]] if p == 0 else [lvls[p % 3]]
+        for k, sv in enumerate(sevs):
+            sid = f"P{p:02d}_{k}"
+            Zl.append(rg.normal(0.0, 1.0, (25, 4)).astype(np.float32))
+            Xl.append(rg.poisson(mu[None, :], size=(25, G)).astype(np.float32))
+            dl.append(np.full(25, sid)); rows.append({"sid": sid, "patient": f"P{p:02d}", "sev": sv})
+    m1 = pd.DataFrame(rows).set_index("sid"); m1["sev"] = pd.Categorical(m1["sev"], categories=lvls)
+    r1 = fl.fit_arrays(np.vstack(Zl), np.concatenate(dl), m1, design="~ sev", contrast="sev", sample_blocks=m1["patient"], X_expr=sp.csr_matrix(np.vstack(Xl)), align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert r1.state_fdr is not None and np.all(np.isfinite(r1.state_fdr))
+
+    Zl2, Xl2, dl2, rows2 = [], [], [], []
+    for p in range(3):
+        for k in range(4):
+            sid = f"Q{p}_{k}"
+            Zl2.append(rg.normal(0.0, 1.0, (25, 4)).astype(np.float32))
+            Xl2.append(rg.poisson(mu[None, :], size=(25, G)).astype(np.float32))
+            dl2.append(np.full(25, sid)); rows2.append({"sid": sid, "patient": f"Q{p}", "sev": lvls[k % 3], "age": float(30 + 10 * p + k)})
+    m2 = pd.DataFrame(rows2).set_index("sid"); m2["sev"] = pd.Categorical(m2["sev"], categories=lvls)
+    r2 = fl.fit_arrays(np.vstack(Zl2), np.concatenate(dl2), m2, design="~ sev + age", contrast="sev", sample_blocks=m2["patient"], X_expr=sp.csr_matrix(np.vstack(Xl2)), align="none", test_intrinsic=True, seed=0, device="cpu")
+    assert r2.state_fdr is not None and np.all(np.isfinite(r2.state_fdr))
+
+
+def test_v0120_r2_omnibus_4x3_no_runaway_enum():
+    """q >= 2 omnibus designs with small b_orbit but huge raw labelings never enumerate past max_draws."""
+    rg = np.random.default_rng(12022)
+    D, n_per = 12, 30
+    Z = np.vstack([rg.normal(0.0, 1.0, (n_per, 4)) for _ in range(D)]).astype(np.float32)
+    dl = np.concatenate([np.full(n_per, f"D{d:02d}") for d in range(D)])
+    m = pd.DataFrame({"grp": pd.Categorical(["A", "B", "C", "D"] * 3)}, index=[f"D{d:02d}" for d in range(D)])
+    r = fl.fit_arrays(Z, dl, m, design="~ grp", contrast="grp", align="none", test_intrinsic=False, n_draws=256, seed=0, device="cpu")
+    assert int(r.n_draws_used) <= 256
+
+
+def test_v0120_r2_sorted_fractions_and_novel_types_no_merge():
+    """Centered-coherence pair scale keeps disjoint sorted fractions unmerged and novel case clusters stationary."""
+    rg = np.random.default_rng(12023)
+    K = 10
+    imm = np.zeros((4, K)); imm[0, 1] = 3.0; imm[1, 1] = -3.0; imm[2, 2] = 3.0; imm[3, 2] = -3.0
+    epi = np.zeros((4, K)); epi[:, 0] = 11.2; epi[0, 4] = 3.0; epi[1, 4] = -3.0; epi[2, 5] = 3.0; epi[3, 5] = -3.0
+    Zl, dl, lin = [], [], []
+    for d in range(12):
+        ci = rg.choice(4, size=120)
+        base = imm if d % 2 == 0 else epi
+        Zl.append((base[ci] + rg.normal(0.0, 0.7, (120, K))).astype(np.float32))
+        dl.append(np.full(120, f"D{d:02d}")); lin.append(np.full(120, d % 2))
+    Z = np.vstack(Zl); dl_a = np.concatenate(dl); lin_a = np.concatenate(lin)
+    qm = fl.quantize.build_quantized_manifold(Z, dl_a, device="cpu")
+    _, eL, vL, tc = fl.gauge.compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
+    Za, _, _ = fl.wfr.normal_bundle_macro_wfr_pullback(Z, qm, eL, vL, tc, device="cpu")
+    gap = float(np.linalg.norm(Za[lin_a == 0].mean(0) - Za[lin_a == 1].mean(0)))
+    assert gap >= 9.0, f"Disjoint sorted fractions collapsed: gap={gap:.2f}"
+
+
+def test_v0120_r2_two_pass_cumulative_disp_and_single_block():
+    """Two-pass WFR returns cumulative ||Z_aligned - Z||_2 displacement and sets did_align=False when all samples share one block."""
+    rg = np.random.default_rng(12024)
+    D, n_per, K = 8, 120, 6
+    ct = np.zeros((3, K)); ct[1, 0] = 6.0; ct[2, 1] = 6.0
+    Zl, dl = [], []
+    for d in range(D):
+        ci = rg.choice(3, size=n_per)
+        sh = np.array([0.0, 0.0, 4.0, 0.0, 0.0, 0.0]) if d >= 4 else np.zeros(K)
+        Zl.append((ct[ci] + sh[None, :] + rg.normal(0.0, 0.6, (n_per, K))).astype(np.float32))
+        dl.append(np.full(n_per, f"D{d:02d}"))
+    Z = np.vstack(Zl); dl_a = np.concatenate(dl)
+    m = pd.DataFrame({"grp": pd.Categorical(["ctrl"]*4 + ["case"]*4, categories=["ctrl", "case"]), "blk": ["B0"]*D}, index=[f"D{d:02d}" for d in range(D)])
+    r_al = fl.fit_arrays(Z, dl_a, m, design="~ grp", contrast="grp[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
+    assert r_al.did_align and float(np.mean(r_al.normal_disp)) > 1.0
+    r_1b = fl.fit_arrays(Z, dl_a, m, design="~ grp", contrast="grp[T.case]", sample_blocks=m["blk"], align="auto", test_intrinsic=False, seed=0, device="cpu")
+    assert not r_1b.did_align
+
+
+def test_v0120_r2_zero_leaf_pruning_preserves_effective_rank():
+    """Pruned zero-support leaves do not inflate WFR effective rank R_comp."""
+    G0 = np.array([[4.0, 1.0, 0.2], [1.0, 3.0, 0.3], [0.2, 0.3, 2.0]], dtype=np.float64)
+    lm0 = np.array([0.4, 0.35, 0.25], dtype=np.float64)
+    _, ev0, vec0, tc0 = fl.gauge.compute_heat_trace_weights(G0, lm0, n_eff_donor=10.0)
+    r0 = float(np.sum(np.exp(-tc0 * ev0[np.sum(vec0 * vec0, axis=0) > 1e-12])))
+    G6 = np.zeros((9, 9), dtype=np.float64); G6[:3, :3] = G0
+    lm6 = np.array([0.4, 0.35, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    _, ev6, vec6, tc6 = fl.gauge.compute_heat_trace_weights(G6, lm6, n_eff_donor=10.0)
+    r6 = float(np.sum(np.exp(-tc6 * ev6[np.sum(vec6 * vec6, axis=0) > 1e-12])))
+    assert abs(r0 - r6) < 1e-12, f"Empty leaves inflated effective rank: {r0} vs {r6}"
+
+
+def test_v0120_r2_nullable_na_raises_value_error():
+    """Pandas nullable string/boolean <NA> values raise Fulcrum's ValueError instead of Patsy TypeError."""
+    rg = np.random.default_rng(12025)
+    D, n_per = 6, 30
+    Z = np.vstack([rg.normal(0.0, 1.0, (n_per, 4)) for _ in range(D)]).astype(np.float32)
+    dl = np.concatenate([np.full(n_per, f"D{d:02d}") for d in range(D)])
+    m = pd.DataFrame({
+        "cond": pd.array(["ctrl", "ctrl", "ctrl", "case", "case", None], dtype="string"),
+        "flag": pd.array([True, False, None, True, False, True], dtype="boolean"),
+    }, index=[f"D{d:02d}" for d in range(D)])
+    with pytest.raises(ValueError, match="dropped"):
+        fl.fit_arrays(Z, dl, m, design="~ cond + flag", contrast="cond", align="none", test_intrinsic=False, seed=0, device="cpu")
+
+
+def test_v0120_r3_2222_stopping_rule_uses_raw_stream_count():
+    """q >= 2 omnibus designs with b_orbit < b_enum_total must pass b_enum_total to the stopping rule (no premature zero mc_se_q)."""
+    rg = np.random.default_rng(12031)
+    D, n_per = 8, 40
+    # 2-2-2-2 balanced 4-group design: b_exact = 2520, b_orbit = 105, b_enum_total = 2519!
+    Z = np.vstack([rg.normal(0.0, 1.0, (n_per, 4)) for _ in range(D)]).astype(np.float32)
+    dl = np.concatenate([np.full(n_per, f"D{d:02d}") for d in range(D)])
+    m = pd.DataFrame({"grp": pd.Categorical(["A", "A", "B", "B", "C", "C", "D", "D"])}, index=[f"D{d:02d}" for d in range(D)])
+    # Plant a modest 1-leaf boundary shift so self-stopping must not terminate at B=128 with fpc=0!
+    Z[:2 * n_per, 0] += 1.6
+    r = fl.fit_arrays(Z, dl, m, design="~ grp", contrast="grp", align="none", test_intrinsic=False, seed=0, device="cpu")
+    assert r.p_min_attainable == pytest.approx(1.0 / 105.0)
+    # With b_enum_total=2519, either it actually enumerates all 2519 raw draws (mc_se_q == 0),
+    # OR if it stops before 2519 it MUST report strictly positive mc_se_q (never fpc=0 at B=128)!
+    if r.n_draws_used < 2519:
+        assert r.mc_se_q > 0.0
+        assert r.n_draws_used > 128
+
+
+def test_v0120_r7_large_d_peer_selection_cluster_relabel_invariant():
+    """Above D > 512, _select_peer_pairs must be invariant to arbitrary macro-cluster relabeling (even under exact symmetric ties)."""
+    from fulcrum.wfr import _select_peer_pairs
+
+    rg = np.random.default_rng(7701)
+    D, M = 600, 10
+    dm_counts = rg.integers(0, 35, size=(D, M), dtype=np.int64)
+    dm_counts[:, 7] = dm_counts[rg.permutation(D), 2]
+    pres = dm_counts > 0
+    peer_mask = np.ones((D, D), dtype=bool)
+    np.fill_diagonal(peer_mask, False)
+
+    iu0, ju0, em0 = _select_peer_pairs(peer_mask, dm_counts, pres, None)
+    perm = rg.permutation(M)
+    iu1, ju1, em1 = _select_peer_pairs(peer_mask, dm_counts[:, perm], pres[:, perm], None)
+    assert np.array_equal(iu0, iu1) and np.array_equal(ju0, ju1) and np.array_equal(em0, em1)
+
+
+def test_v0120_r7_large_d_600_row_shuffle_and_rotation_invariant():
+    """Above D > 512, full fit_arrays must have 0 call flips under row shuffle and O(K) rotation."""
+    from scipy.stats import ortho_group
+    import fulcrum as fl
+
+    D, npc, K, C = 600, 100, 12, 14
+    for seed in (61003, 61007):
+        rg = np.random.default_rng(seed)
+        cen = rg.normal(0.0, 2.6, (C, K))
+        p0 = rg.dirichlet(np.ones(C) * 2.0)
+        g = np.array(["ctrl", "case"])[rg.permutation(np.arange(D) % 2)]
+        eff = np.where(rg.random(C) < 0.5, rg.normal(0.0, 0.12, C), 0.0)
+        sh = rg.normal(0.0, 1.0, K)
+        sh = sh * (1.5 / np.linalg.norm(sh))
+        Zl, dl = [], []
+        for d in range(D):
+            p = p0 * np.exp(rg.normal(0.0, 0.5, C) + (eff if g[d] == "case" else 0.0))
+            p /= p.sum()
+            ci = rg.choice(C, npc, p=p)
+            Zl.append(cen[ci] + rg.normal(0.0, 0.6, K) + (sh if g[d] == "case" else 0.0) + rg.normal(0.0, 0.8, (npc, K)))
+            dl.extend([f"D{d:04d}"] * npc)
+        Z = np.vstack(Zl).astype(np.float32)
+        dl_arr = np.array(dl)
+        meta = pd.DataFrame({"g": pd.Categorical(g, categories=["ctrl", "case"])}, index=[f"D{d:04d}" for d in range(D)])
+
+        r_base = fl.fit_arrays(Z, dl_arr, meta, design="~ g", contrast="g[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
+        perm = np.random.default_rng(seed + 100).permutation(len(dl_arr))
+        r_shuf = fl.fit_arrays(Z[perm], dl_arr[perm], meta, design="~ g", contrast="g[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
+        assert int(np.sum(r_base.da_sig[perm] != r_shuf.da_sig)) == 0
+
+        Q = ortho_group.rvs(K, random_state=seed + 200)
+        r_rot = fl.fit_arrays((Z @ Q).astype(np.float32), dl_arr, meta, design="~ g", contrast="g[T.case]", align="auto", test_intrinsic=False, seed=0, device="cpu")
+        assert int(np.sum(r_base.da_sig != r_rot.da_sig)) == 0

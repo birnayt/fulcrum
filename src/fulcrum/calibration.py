@@ -161,7 +161,23 @@ def exact_permutation_space_info(
                     neg_sym = False
                     break
 
-    b_orbit = (total // 2) if neg_sym else total
+    sym_order = 2 if neg_sym else 1
+    if (not is_1d) and total >= 2:
+        # Exact label-symmetry subgroup order |G_sym| for q >= 2 omnibus designs:
+        # two category codes are interchangeable across all strata iff their stratum count profiles match identically.
+        uniq_codes = np.unique(unit_codes)
+        profiles: dict[tuple[int, ...], int] = {}
+        for uc in uniq_codes:
+            prof = tuple(int(np.sum(unit_codes[grp] == uc)) for grp in groups)
+            profiles[prof] = profiles.get(prof, 0) + 1
+        g_ord = 1
+        for mult_c in profiles.values():
+            if mult_c > 1:
+                g_ord *= math.factorial(mult_c)
+        if g_ord > 1 and total % g_ord == 0:
+            sym_order = g_ord
+
+    b_orbit = total // sym_order
     b_nontrivial = max(b_orbit - 1, 0)
     p_min = 0.0 if b_orbit > 10**18 else (1.0 / float(b_orbit) if b_orbit > 0 else 0.0)
     return {
@@ -237,6 +253,8 @@ class StratifiedPermutationStream:
         self.blk_inv = info["blk_inv"]
         self.neg_symmetric = bool(info["neg_symmetric"])
         self.b_nontrivial = int(info["b_nontrivial"])
+        _raw_enum = int(info["b_exact"]) // (2 if info["neg_symmetric"] else 1)
+        self.b_enum_total = max(_raw_enum - 1, 0)
 
         if self.mode == "between_block":
             n_blks = int(self.blk_inv.max()) + 1
@@ -293,7 +311,7 @@ class StratifiedPermutationStream:
             shape = (0, self.D) if self.is_1d else (0, self.D, self.q)
             return np.empty(shape, dtype=np.float64), True
 
-        if self.n_emitted + n_want > (self.b_nontrivial // 2):
+        if self.n_emitted + n_want > (self.b_enum_total // 2):
             return self._enumerate_remaining(), True
 
         plist: list[np.ndarray] = []
@@ -311,7 +329,7 @@ class StratifiedPermutationStream:
                 if len(plist) >= n_want:
                     break
         self.n_emitted += len(plist)
-        if self.n_emitted >= self.b_nontrivial:
+        if self.n_emitted >= self.b_enum_total:
             self.exact_complete = True
         elif len(plist) < n_want:
             # Rejection sampling saturated a small finite space; finish exact deterministic enumeration
@@ -1427,7 +1445,7 @@ def run_exchangeable_da_inference(
     tracker = SequentialCalibrationTracker(
         obs_max_abs,
         p_min_attainable=p_min_attainable,
-        b_nontrivial=b_nontrivial if use_perm else 0,
+        b_nontrivial=perm_stream.b_enum_total if (use_perm and perm_stream is not None) else 0,
         n_groups=16,
     )
     omni_med_list: list[float] = []

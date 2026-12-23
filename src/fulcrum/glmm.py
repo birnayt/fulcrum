@@ -125,6 +125,18 @@ def build_design_matrix(
     Validates finite values, full column rank, and intercept presence (unless a zero-sum contrast is given).
     """
     meta = sample_meta.copy()
+    # Coerce pandas nullable extension dtypes (Int64/Float64/boolean/string/ArrowDtype) to standard NumPy/object dtypes for Patsy (panbiota#14)
+    for _col in list(meta.columns):
+        _dt = meta[_col].dtype
+        if isinstance(_dt, pd.CategoricalDtype):
+            continue
+        if isinstance(_dt, pd.api.extensions.ExtensionDtype):
+            if pd.api.types.is_bool_dtype(_dt):
+                meta[_col] = meta[_col].to_numpy(dtype=bool) if not meta[_col].isna().any() else meta[_col].to_numpy(dtype=object, na_value=np.nan)
+            elif pd.api.types.is_numeric_dtype(_dt):
+                meta[_col] = meta[_col].to_numpy(dtype=np.float64, na_value=np.nan)
+            else:
+                meta[_col] = meta[_col].to_numpy(dtype=object, na_value=np.nan)
     dm = patsy.dmatrix(design, data=meta, return_type="dataframe")
     if len(dm) != len(meta):
         n_dropped = len(meta) - len(dm)
