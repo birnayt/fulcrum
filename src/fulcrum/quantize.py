@@ -691,15 +691,29 @@ def _effective_rank(cov: np.ndarray, K: int) -> float:
     return float(np.clip((tr1 * tr1) / tr2, 1.0, float(K)))
 
 
+def _donor_support_count(donor_counts: np.ndarray) -> float:
+    """Scale-invariant harmonic median donor cell count (1 / median_d(1 / n_d)).
+
+    Resists ultra-low-count donors when strictly fewer than half of donors are tiny.
+    """
+    if len(donor_counts) == 0:
+        return 0.0
+    dc = np.maximum(np.asarray(donor_counts, dtype=np.float64), 1.0)
+    return float(1.0 / np.median(1.0 / dc))
+
+
 def build_quantized_manifold(
     Z: np.ndarray,
     donor_labels: np.ndarray,
     device: str = "auto",
 ) -> QuantizedManifold:
     """
-    Deterministic O(N K log M) donor-balanced Schwarz-BIC Ward-PCA quantization + streaming soft accumulation.
-    Uses ONE unified split criterion (exact 1D Schwarz BIC > 0) with Smyth-EB-moderated leaf variances,
-    scale-invariant effective-rank log-determinants, and exact log-posterior top-q candidate selection.
+    Deterministic O(N K log M) Schwarz-BIC Ward-PCA quantization + streaming soft accumulation.
+    Builds the tree with equal cell weights (1 / N) and a scale-invariant harmonic-median
+    donor-scale floor (min_child_mass = 1 / max(n_eff_donor, 2), n_eff_donor = 1 / median_d(1 / n_d)).
+    Leaf centroids, iso_var, k_eff, TreeNode.mass, and n_eff_node remain equal-cell-weighted, while
+    equal donor weights (1 / (D * n_d)) are restored for leaf_masses, gram_leaves, and cell_weights
+    (combining donor-weighted priors with equal-cell geometry during soft assignment).
     """
     from .glmm import smyth_eb_shrink
 
@@ -710,8 +724,10 @@ def build_quantized_manifold(
     donor_codes = donor_codes.astype(np.int32)
     D = len(donor_names)
 
-    n_eff_donor = float(D / np.sum(1.0 / np.maximum(donor_counts.astype(np.float64), 1.0)))
-    w = 1.0 / (float(D) * donor_counts[donor_codes].astype(np.float64))
+    dc_f = np.maximum(donor_counts.astype(np.float64), 1.0)
+    n_eff_donor = _donor_support_count(donor_counts)
+    w_tree = np.full(N, 1.0 / float(max(N, 1)), dtype=np.float64)
+    w = 1.0 / (float(D) * dc_f[donor_codes])
     min_child_mass = 1.0 / max(n_eff_donor, 2.0)
 
     torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
@@ -720,10 +736,10 @@ def build_quantized_manifold(
     if torch_dev is not None:
         import torch
         Z_gpu = torch.as_tensor(Z32, dtype=torch.float32, device=torch_dev)
-        w_gpu = torch.as_tensor(w, dtype=torch.float64, device=torch_dev)
+        w_gpu = torch.as_tensor(w_tree, dtype=torch.float64, device=torch_dev)
 
     root_idx = np.arange(N, dtype=np.int32)
-    mu0, cov0, m0, ne0 = _weighted_moments_chunked(Z32, w, root_idx, Z_gpu, w_gpu, torch_dev)
+    mu0, cov0, m0, ne0 = _weighted_moments_chunked(Z32, w_tree, root_idx, Z_gpu, w_gpu, torch_dev)
     iso0 = max(float(np.trace(cov0)) / max(K, 1), 1e-12)
     keff0 = _effective_rank(cov0, K)
     nodes: list[TreeNode] = [
@@ -779,7 +795,7 @@ def build_quantized_manifold(
             project_x -= node.centroid[None, :]
             projs = project_x @ axes_mat.astype(np.float64)
             del project_x
-            wi_node = w[node.indices]
+            wi_node = w_tree[node.indices]
             best_bic = -np.inf
             best_axis = None
             best_cut = 0.0
@@ -798,8 +814,8 @@ def build_quantized_manifold(
         if len(idx_L) < 2 or len(idx_R) < 2:
             continue
 
-        muL, covL, mL, neL = _weighted_moments_chunked(Z32, w, idx_L, Z_gpu, w_gpu, torch_dev)
-        muR, covR, mR, neR = _weighted_moments_chunked(Z32, w, idx_R, Z_gpu, w_gpu, torch_dev)
+        muL, covL, mL, neL = _weighted_moments_chunked(Z32, w_tree, idx_L, Z_gpu, w_gpu, torch_dev)
+        muR, covR, mR, neR = _weighted_moments_chunked(Z32, w_tree, idx_R, Z_gpu, w_gpu, torch_dev)
         isoL = max(float(np.trace(covL)) / max(K, 1), 1e-12)
         isoR = max(float(np.trace(covR)) / max(K, 1), 1e-12)
         keffL = _effective_rank(covL, K)
@@ -815,6 +831,11 @@ def build_quantized_manifold(
         nodes.append(TreeNode(node_id=idR, parent=nid, indices=idx_R, mass=mR, n_eff_node=neR, centroid=muR, iso_var=isoR, k_eff=keffR, n_cells=len(idx_R)))
         queue.append((idL, covL))
         queue.append((idR, covR))
+
+    del w_tree
+    if w_gpu is not None:
+        del w_gpu
+        w_gpu = None
 
     leaf_node_ids = []
     leaf_centroids = []
@@ -832,7 +853,7 @@ def build_quantized_manifold(
             leaf_iso_vars.append(node.iso_var)
             leaf_k_effs.append(node.k_eff)
             leaf_ncells.append(node.n_cells)
-            leaf_masses.append(node.mass)
+            leaf_masses.append(float(np.sum(w[node.indices])))
             cell_leaf_hard[node.indices] = lid
             node.indices = None
 
@@ -857,6 +878,8 @@ def build_quantized_manifold(
         C2_leaf = C_leaf.copy()
         G = np.ones((1, 1), dtype=np.float64)
     elif torch_dev is not None:
+        import torch
+        w_gpu = torch.as_tensor(w, dtype=torch.float64, device=torch_dev)
         C_leaf, C2_leaf, G, cell_leaf_hard = _streaming_accumulate_cuda(
             Z_gpu, leaf_centroids_arr, leaf_iso_vars_arr, leaf_masses_arr, w_gpu, donor_codes, D, q_cand, mass_cut, torch_dev, leaf_k_eff=leaf_k_eff_arr
         )

@@ -60,7 +60,7 @@ It handles real clinical designs: multiple covariates, splines, 3+ level omnibus
 
 ## How it works
 
-1. **Quantize the manifold.** Cells are split recursively along donor-balanced principal axes with one Schwarz-BIC split rule using vectorized mirror-symmetric 7-start histogram EM, then softly assigned to the resulting leaves.
+1. **Quantize the manifold.** Cells are split recursively along equal-cell-weight (`1 / N`) principal axes with one Schwarz-BIC split rule using vectorized mirror-symmetric 7-start histogram EM and a scale-invariant harmonic-median donor-scale floor (`1 / median_d(1 / n_d)`). Leaf centroids and variances stay equal-cell-weighted, while equal donor weights (`1 / (D * n_d)`) are restored for `leaf_masses`, `gram_leaves`, `cell_weights`, and soft-assignment priors.
 2. **Anchor the composition.** Label-blind spectral weights favor leaves that are distinct and replicated across donors, so an expanding population cannot shift the baseline of unchanged ones:
 
 $$
@@ -234,7 +234,7 @@ Fulcrum exposes zero dataset-specific tuning knobs. Fixed conventions in `src/fu
 
 | Module | Fixed constants | Role |
 |---|---|---|
-| `quantize.py` | Top min(3, k_act) axes; 256 bins; 7-start EM (35-step); var floor max(0.05 v₁, 4 dx²); `lp >= -50`; GPU at N ≥ 50k; `float64` axes | Orientation-invariant split search, sparse assignment (7 tracked cliffs), CPU/GPU parity |
+| `quantize.py` | Top min(3, k_act) axes; 256 bins; 7-start EM (35-step); var floor max(0.05 v₁, 4 dx²); `lp >= -50`; GPU at N ≥ 50k; `float64` axes; `n_eff_donor = 1 / median_d(1 / n_d)` | Equal-cell tree geometry with harmonic-median donor-scale floor, equal-donor priors/Gram (7 tracked cliffs), CPU/GPU parity |
 | `gauge.py` | Cauchy w/(1+z²) with floor `0.25*se_med^2`; 30/25/100 IRWLS; 11-comp ash EM (25 steps, `2.0*se_med`); zero-leaf pruning; 0.5 breakdown | Robust Stage-1/2 gauge, active-masked omnibus Cauchy, sign-preserving shrinkage |
 | `wfr.py` | Two-pass KL-UOT (`n_passes = 2`, tol 1e-6); coherence `r_pair` (`q25`, `0.5*d_intra`, `2*r_pair`, `4*global_iso` floor, `0.1*tau`); `dm_counts >= 4`; ±1.5 clip; D > 512 64-peer | Pairwise Fréchet alignment breaking self-matching traps (6 sensitive constants) |
 | `glmm.py` | Unregularized thin-SVD PQL (tol 1e-10, cap 500, damp 0.5); `eta` in [-12, 18]; ±10.0 resid clip & `sigma2_0` cap 4.0; 8 Laplace steps; `φ_raw >= 1e-4`; lev ≤ 0.90; nullable dtype coercion | Converged nuisance GLMM, Laplace score residuals, Smyth EB moderation |
